@@ -202,15 +202,17 @@ impl MistralClient {
             .await?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let response_text = response.text().await?;
 
         if !status.is_success() {
             error!("Mistral request failed: {}", status);
             error!("Response: {}", response_text);
-            return Err(anyhow::anyhow!(
-                "Mistral API error: {} - {}",
+            return Err(crate::retry::api_error(
+                "Mistral API error",
                 status,
-                response_text
+                &headers,
+                response_text,
             ));
         }
 
@@ -262,13 +264,15 @@ impl MistralClient {
 
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let error_text = response.text().await?;
             error!("Mistral streaming request failed: {}", status);
             error!("Response: {}", error_text);
-            return Err(anyhow::anyhow!(
-                "Mistral API error: {} - {}",
+            return Err(crate::retry::api_error(
+                "Mistral API error",
                 status,
-                error_text
+                &headers,
+                error_text,
             ));
         }
 

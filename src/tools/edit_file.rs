@@ -30,6 +30,11 @@ pub async fn edit_file(
     let path = extract_string_arg!(call, "path");
     let old_text = extract_string_arg!(call, "old_text");
     let new_text = extract_string_arg!(call, "new_text");
+    let replace_all = call
+        .arguments
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     debug!(
         "TOOL CALL: Edit('{}', {} -> {} bytes)",
@@ -73,13 +78,34 @@ pub async fn edit_file(
             // Normalize old_text to use the file's line endings for matching
             let normalized_old_text = normalize_line_endings(old_text, file_line_ending);
 
-            if !content.contains(&normalized_old_text) {
+            if normalized_old_text.is_empty() {
+                return Ok(ToolResult {
+                    tool_use_id,
+                    content: "old_text must not be empty".to_string(),
+                    is_error: true,
+                });
+            }
+
+            let occurrences = content.matches(normalized_old_text.as_str()).count();
+            if occurrences == 0 {
                 return Ok(ToolResult {
                     tool_use_id,
                     content: format!(
                         "Text not found in file '{}': {}",
                         absolute_path.display(),
                         normalized_old_text
+                    ),
+                    is_error: true,
+                });
+            }
+
+            if occurrences > 1 && !replace_all {
+                return Ok(ToolResult {
+                    tool_use_id,
+                    content: format!(
+                        "old_text matches {} locations in '{}'. Include more surrounding context so it matches exactly once, or set replace_all to true to replace every occurrence.",
+                        occurrences,
+                        absolute_path.display()
                     ),
                     is_error: true,
                 });
@@ -139,7 +165,7 @@ pub fn create_edit_file_tool(
         description: if yolo_mode {
             "Edit a file (YOLO MODE - no security checks)".to_string()
         } else {
-            "Replace specific text in a file with new text".to_string()
+            "Replace specific text in a file with new text. old_text must match exactly once unless replace_all is true".to_string()
         },
         input_schema: json!({
             "type": "object",
@@ -155,6 +181,10 @@ pub fn create_edit_file_tool(
                 "new_text": {
                     "type": "string",
                     "description": "New text to replace with"
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace every occurrence of old_text (default false). When false, old_text must match exactly once."
                 }
             },
             "required": ["path", "old_text", "new_text"]

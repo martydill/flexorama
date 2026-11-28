@@ -304,16 +304,18 @@ impl OllamaClient {
             .await?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let response_text = response.text().await?;
 
         if !status.is_success() {
             error!("=== Ollama Request Failed ===");
             error!("Status: {}", status);
             error!("Response: {}", response_text);
-            return Err(anyhow::anyhow!(
-                "Ollama API error: {} - {}",
+            return Err(crate::retry::api_error(
+                "Ollama API error",
                 status,
-                response_text
+                &headers,
+                response_text,
             ));
         }
 
@@ -378,14 +380,16 @@ impl OllamaClient {
 
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let error_text = response.text().await?;
             error!("=== Ollama Streaming Request Failed ===");
             error!("Status: {}", status);
             error!("Response: {}", error_text);
-            return Err(anyhow::anyhow!(
-                "Ollama API error: {} - {}",
+            return Err(crate::retry::api_error(
+                "Ollama API error",
                 status,
-                error_text
+                &headers,
+                error_text,
             ));
         }
 

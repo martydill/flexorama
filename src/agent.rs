@@ -18,6 +18,8 @@ struct SavedConversationContext {
     system_prompt: Option<String>,
     current_conversation_id: Option<String>,
     model: String,
+    max_tokens: u32,
+    temperature: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +124,8 @@ pub struct Agent {
     hook_manager: Option<Arc<HookManager>>,
     // Reasoning effort level
     effort: crate::config::EffortLevel,
+    max_tokens: u32,
+    temperature: f32,
 }
 
 impl Agent {
@@ -218,6 +222,8 @@ impl Agent {
             suppress_output: false,
             hook_manager,
             effort: config.effort,
+            max_tokens: config.max_tokens,
+            temperature: config.temperature,
         }
     }
 
@@ -952,8 +958,8 @@ impl Agent {
                         &self.model,
                         self.conversation_manager.conversation.clone(),
                         &available_tools,
-                        4096,
-                        0.7,
+                        self.max_tokens,
+                        self.temperature,
                         self.conversation_manager.system_prompt.as_ref(),
                         self.effort,
                         Arc::clone(on_content),
@@ -966,8 +972,8 @@ impl Agent {
                         &self.model,
                         self.conversation_manager.conversation.clone(),
                         &available_tools,
-                        4096,
-                        0.7,
+                        self.max_tokens,
+                        self.temperature,
                         self.conversation_manager.system_prompt.as_ref(),
                         self.effort,
                         cancellation_flag.clone(),
@@ -1134,8 +1140,27 @@ impl Agent {
                         }
                     }
 
-                    // Use the new display system and execute tool
-                    let result = self.execute_tool_with_display(&call_to_run).await;
+                    // Use the new display system and execute tool. Race it against
+                    // the cancellation flag so ESC stops long-running tools; dropping
+                    // the tool future kills any child process it spawned.
+                    let result = {
+                        let tool_future = self.execute_tool_with_display(&call_to_run);
+                        tokio::pin!(tool_future);
+                        let cancel_watch = async {
+                            loop {
+                                if cancellation_flag.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                        };
+                        tokio::select! {
+                            result = &mut tool_future => result,
+                            _ = cancel_watch => {
+                                return Err(anyhow::anyhow!("CANCELLED"));
+                            }
+                        }
+                    };
                     if let (Some(db), Some(_conversation_id)) = (
                         self.conversation_manager.database_manager.clone(),
                         self.conversation_manager.current_conversation_id.clone(),
@@ -1372,6 +1397,14 @@ impl Agent {
     }
 
     /// Get the current plan mode state
+    pub fn max_tokens(&self) -> u32 {
+        self.max_tokens
+    }
+
+    pub fn temperature(&self) -> f32 {
+        self.temperature
+    }
+
     pub fn plan_mode(&self) -> bool {
         self.plan_mode
     }
@@ -1408,8 +1441,8 @@ impl Agent {
             provider: self.provider,
             base_url: self.base_url.clone(),
             default_model: self.model.clone(),
-            max_tokens: 4096,
-            temperature: 0.7,
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
             default_system_prompt: self.conversation_manager.system_prompt.clone(),
             bash_security: current_security,
             file_security: crate::security::FileSecurity::default(),
@@ -1552,7 +1585,17 @@ impl Agent {
             system_prompt: self.conversation_manager.system_prompt.clone(),
             current_conversation_id: self.conversation_manager.current_conversation_id.clone(),
             model: self.model.clone(),
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
         });
+
+        // Apply subagent sampling overrides
+        if let Some(max_tokens) = subagent_config.max_tokens {
+            self.max_tokens = max_tokens;
+        }
+        if let Some(temperature) = subagent_config.temperature {
+            self.temperature = temperature;
+        }
 
         // Set system prompt
         self.conversation_manager.system_prompt = Some(subagent_config.system_prompt.clone());
@@ -1604,6 +1647,8 @@ impl Agent {
             self.conversation_manager.current_conversation_id =
                 saved_context.current_conversation_id;
             self.set_model_local(saved_context.model);
+            self.max_tokens = saved_context.max_tokens;
+            self.temperature = saved_context.temperature;
         } else {
             // Reset to default configuration if no saved context
             self.conversation_manager.system_prompt = None;
@@ -2498,6 +2543,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_uses_configured_sampling_and_subagent_overrides() {
+        use std::collections::HashSet;
+        let mut config = Config::default();
+        config.max_tokens = 12000;
+        config.temperature = 0.2;
+        let mut agent = Agent::new(config, "test-model".to_string(), false, false);
+        assert_eq!(agent.max_tokens(), 12000);
+        assert!((agent.temperature() - 0.2).abs() < f32::EPSILON);
+
+        let saved = agent.get_config_for_save().await;
+        assert_eq!(saved.max_tokens, 12000);
+        assert!((saved.temperature - 0.2).abs() < f32::EPSILON);
+
+        let subagent_config = subagent::SubagentConfig {
+            name: "sampler".to_string(),
+            system_prompt: "Subagent prompt".to_string(),
+            model: None,
+            allowed_tools: HashSet::new(),
+            denied_tools: HashSet::new(),
+            max_tokens: Some(2048),
+            temperature: Some(0.9),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+
+        agent.switch_to_subagent(&subagent_config).await.unwrap();
+        assert_eq!(agent.max_tokens(), 2048);
+        assert!((agent.temperature() - 0.9).abs() < f32::EPSILON);
+
+        agent.exit_subagent().await.unwrap();
+        assert_eq!(agent.max_tokens(), 12000);
+        assert!((agent.temperature() - 0.2).abs() < f32::EPSILON);
+    }
+
+    #[tokio::test]
     async fn exit_subagent_restores_context() {
         use std::collections::HashSet;
         let config = Config::default();
@@ -2574,6 +2654,8 @@ mod tests {
             system_prompt: Some("Prompt".to_string()),
             current_conversation_id: Some("id-1".to_string()),
             model: "model-1".to_string(),
+            max_tokens: 4096,
+            temperature: 0.7,
         };
 
         let cloned = context.clone();
