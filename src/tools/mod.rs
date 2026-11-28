@@ -21,6 +21,7 @@ pub mod read_file;
 pub mod search_in_files;
 pub mod security_utils;
 pub mod types;
+pub mod walk;
 pub mod write_file;
 
 // New display system modules

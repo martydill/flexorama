@@ -26,7 +26,8 @@ The Flexorama supports the following features:
 - **write_file**: Write content to a file (creates if doesn't exist)
 - **edit_file**: Replace specific text in a file with new text
 - **list_directory**: List contents of a directory
-- **glob**: Find files and directories using glob patterns (read-only)
+- **glob**: Find files and directories using glob patterns (read-only); respects .gitignore and skips hidden entries unless the pattern names them (e.g. `.github/**`)
+- **search_in_files**: ripgrep-style content search (read-only): regex or `literal` queries, `case_insensitive`, `glob` / `file_type` filters, `context` / `before_context` / `after_context` lines, and `output_mode` of `content`, `files_with_matches`, or `count`. Respects .gitignore and skips hidden files, `.git`, and binary files (`include_hidden` / `no_ignore` to override)
 - **create_directory**: Create a directory (and parent directories if needed)
 - **delete_file**: Delete a file or directory
 - **bash**: Execute shell commands and return the output (with security)
