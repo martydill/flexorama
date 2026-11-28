@@ -1,8 +1,8 @@
 use crate::anthropic::{AnthropicResponse, ContentBlock, Message, Usage};
 use crate::config::EffortLevel;
 use crate::tools::Tool;
-use anyhow::Result;
 use crate::transport;
+use anyhow::Result;
 use log::debug;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -417,7 +417,10 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn client() -> GeminiClient {
-        GeminiClient::new("test-key".to_string(), "https://gemini.test/v1beta".to_string())
+        GeminiClient::new(
+            "test-key".to_string(),
+            "https://gemini.test/v1beta".to_string(),
+        )
     }
 
     fn message(role: &str, blocks: Vec<ContentBlock>) -> Message {
@@ -480,20 +483,18 @@ mod tests {
         assert_eq!(wire["contents"][0]["parts"][0]["text"], json!("question"));
         assert_eq!(wire["contents"][1]["role"], json!("model"));
         assert_eq!(wire["generationConfig"]["maxOutputTokens"], json!(900));
-        assert_eq!(wire["tools"][0]["functionDeclarations"][0]["name"], json!("read_file"));
+        assert_eq!(
+            wire["tools"][0]["functionDeclarations"][0]["name"],
+            json!("read_file")
+        );
         assert!(wire.get("tools").is_some());
     }
 
     #[test]
     fn build_request_sends_images_as_inline_data() {
         let image = ContentBlock::image("image/png".to_string(), "aGk=".to_string());
-        let request = client().build_request(
-            vec![message("user", vec![image])],
-            &[],
-            100,
-            0.5,
-            None,
-        );
+        let request =
+            client().build_request(vec![message("user", vec![image])], &[], 100, 0.5, None);
 
         let wire = serde_json::to_value(&request).unwrap();
         let part = &wire["contents"][0]["parts"][0];
@@ -503,7 +504,11 @@ mod tests {
 
     #[test]
     fn build_request_only_sends_tool_calls_with_thought_signatures() {
-        let mut signed = ContentBlock::tool_use("call-1".to_string(), "read_file".to_string(), json!({ "path": "x" }));
+        let mut signed = ContentBlock::tool_use(
+            "call-1".to_string(),
+            "read_file".to_string(),
+            json!({ "path": "x" }),
+        );
         signed.thought_signature = Some("sig-1".to_string());
         let unsigned = ContentBlock::tool_use("call-2".to_string(), "glob".to_string(), json!({}));
 
@@ -528,8 +533,11 @@ mod tests {
         let mut tool_use =
             ContentBlock::tool_use("call-1".to_string(), "read_file".to_string(), json!({}));
         tool_use.thought_signature = Some("sig".to_string());
-        let json_result =
-            ContentBlock::tool_result("call-1".to_string(), r#"{"content":"body"}"#.to_string(), None);
+        let json_result = ContentBlock::tool_result(
+            "call-1".to_string(),
+            r#"{"content":"body"}"#.to_string(),
+            None,
+        );
 
         let request = client().build_request(
             vec![
@@ -557,18 +565,16 @@ mod tests {
             None,
         );
 
-        let request = client().build_request(
-            vec![message("user", vec![result])],
-            &[],
-            100,
-            0.5,
-            None,
-        );
+        let request =
+            client().build_request(vec![message("user", vec![result])], &[], 100, 0.5, None);
 
         let wire = serde_json::to_value(&request).unwrap();
         let response_part = &wire["contents"][0]["parts"][0]["functionResponse"];
         assert_eq!(response_part["name"], json!("unknown-tool"));
-        assert_eq!(response_part["response"], json!({ "result": "plain failure text" }));
+        assert_eq!(
+            response_part["response"],
+            json!({ "result": "plain failure text" })
+        );
     }
 
     #[test]
@@ -598,7 +604,11 @@ mod tests {
         assert_eq!(tool_use.name.as_deref(), Some("read_file"));
         assert_eq!(tool_use.input, Some(json!({ "path": "z" })));
         assert_eq!(tool_use.thought_signature.as_deref(), Some("s"));
-        assert!(tool_use.id.as_deref().unwrap_or_default().starts_with("gemini_call_"));
+        assert!(tool_use
+            .id
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("gemini_call_"));
 
         let tool_result = &mapped.content[2];
         assert_eq!(tool_result.block_type, "tool_result");

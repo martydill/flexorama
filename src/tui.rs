@@ -388,7 +388,11 @@ impl Tui {
             let visible_end = (scroll_offset + max_visible).min(prompt.options.len());
 
             // Move cursor to start and clear from there
-            let _ = execute!(stdout, cursor::MoveTo(0, 0), ct::Clear(ct::ClearType::FromCursorDown));
+            let _ = execute!(
+                stdout,
+                cursor::MoveTo(0, 0),
+                ct::Clear(ct::ClearType::FromCursorDown)
+            );
 
             // Print title
             println!("\x1b[1;36m{}\x1b[0m", prompt.title); // Bold cyan
@@ -437,7 +441,9 @@ impl Tui {
                             KeyCode::Esc => {
                                 break 'outer None;
                             }
-                            KeyCode::Char('c') if key_event.modifiers.contains(KeyModifiers::CONTROL) => {
+                            KeyCode::Char('c')
+                                if key_event.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
                                 break 'outer None;
                             }
                             KeyCode::Enter => {
@@ -469,7 +475,8 @@ impl Tui {
                             KeyCode::PageDown => {
                                 let max_idx = prompt.options.len().saturating_sub(1);
                                 selected = (selected + max_visible).min(max_idx);
-                                scroll_offset = (scroll_offset + max_visible).min(max_idx.saturating_sub(max_visible.saturating_sub(1)));
+                                scroll_offset = (scroll_offset + max_visible)
+                                    .min(max_idx.saturating_sub(max_visible.saturating_sub(1)));
                                 break;
                             }
                             KeyCode::Home => {

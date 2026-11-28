@@ -470,10 +470,7 @@ mod tests {
 
     impl crate::output::OutputSink for RecordingSink {
         fn write(&self, text: &str, is_err: bool) {
-            self.lines
-                .lock()
-                .unwrap()
-                .push((text.to_string(), is_err));
+            self.lines.lock().unwrap().push((text.to_string(), is_err));
         }
 
         fn flush(&self) {}
@@ -510,7 +507,12 @@ mod tests {
             "/exit",
             "/quit",
         ] {
-            assert!(out.contains(command), "help is missing {}: {}", command, out);
+            assert!(
+                out.contains(command),
+                "help is missing {}: {}",
+                command,
+                out
+            );
         }
     }
 
@@ -559,6 +561,9 @@ mod tests {
         assert!(!out.is_empty(), "yolo warning should print something");
 
         let mcp_out = capture(|| display_mcp_yolo_warning());
-        assert!(!mcp_out.is_empty(), "mcp yolo warning should print something");
+        assert!(
+            !mcp_out.is_empty(),
+            "mcp yolo warning should print something"
+        );
     }
 }

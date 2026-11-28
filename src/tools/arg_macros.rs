@@ -196,16 +196,10 @@ mod tests {
     #[test]
     fn extract_int_arg_fails_when_missing_or_invalid() {
         let missing = int_arg(json!({}), "count").unwrap_err();
-        assert_eq!(
-            missing.to_string(),
-            "Missing or invalid 'count' argument"
-        );
+        assert_eq!(missing.to_string(), "Missing or invalid 'count' argument");
 
         let invalid = int_arg(json!({ "count": "42" }), "count").unwrap_err();
-        assert_eq!(
-            invalid.to_string(),
-            "Missing or invalid 'count' argument"
-        );
+        assert_eq!(invalid.to_string(), "Missing or invalid 'count' argument");
     }
 
     #[test]

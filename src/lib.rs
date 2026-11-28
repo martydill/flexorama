@@ -2,7 +2,6 @@
 
 #[macro_use]
 pub mod output;
-pub mod tests_support;
 pub mod acp;
 pub mod agent;
 pub mod anthropic;
@@ -33,6 +32,7 @@ pub mod security;
 pub mod setup;
 pub mod skill;
 pub mod subagent;
+pub mod tests_support;
 pub mod tools;
 pub mod transport;
 pub mod tui;

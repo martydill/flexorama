@@ -5,9 +5,9 @@ use crate::anthropic::{AnthropicResponse, Message};
 use crate::config::EffortLevel;
 use crate::openai::OpenAIClient;
 use crate::tools::Tool;
+use crate::transport;
 use anyhow::Result;
 use log::{debug, info};
-use crate::transport;
 use serde::Deserialize;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -124,7 +124,16 @@ impl OpenRouterClient {
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
         self.openai_client
-            .create_message(model, messages, tools, max_tokens, temperature, system_prompt, effort, cancellation_flag)
+            .create_message(
+                model,
+                messages,
+                tools,
+                max_tokens,
+                temperature,
+                system_prompt,
+                effort,
+                cancellation_flag,
+            )
             .await
     }
 
@@ -142,7 +151,17 @@ impl OpenRouterClient {
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
         self.openai_client
-            .create_message_stream(model, messages, tools, max_tokens, temperature, system_prompt, effort, on_content, cancellation_flag)
+            .create_message_stream(
+                model,
+                messages,
+                tools,
+                max_tokens,
+                temperature,
+                system_prompt,
+                effort,
+                on_content,
+                cancellation_flag,
+            )
             .await
     }
 }

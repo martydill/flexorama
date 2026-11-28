@@ -572,7 +572,12 @@ impl HookManager {
                 // -NoProfile: Don't load profile scripts (faster startup)
                 // -NonInteractive: Don't prompt for input (prevents "supply values for parameters" prompts)
                 // -Command: Execute the command
-                cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command.command]);
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &command.command,
+                ]);
             } else if shell.contains("cmd") {
                 cmd.args(["/C", &command.command]);
             } else {
@@ -683,8 +688,7 @@ impl HookManager {
             .with_context(|| format!("Failed to read hooks {}", path.display()))?;
 
         // Try parsing with "hooks" wrapper first (standard Claude Code format)
-        let hooks_map = if let Ok(wrapper) = serde_json::from_str::<HooksWrapper>(&content)
-        {
+        let hooks_map = if let Ok(wrapper) = serde_json::from_str::<HooksWrapper>(&content) {
             wrapper.hooks
         } else if let Ok(flat) = serde_json::from_str::<HooksFlat>(&content) {
             // Fall back to flat format (events at root level)
@@ -788,7 +792,8 @@ mod tests {
         manager.hooks.insert(
             "Stop".to_string(),
             vec![HookCommand {
-                command: "printf '{\"continue\":false,\"stopReason\":\"Not done yet\"}'".to_string(),
+                command: "printf '{\"continue\":false,\"stopReason\":\"Not done yet\"}'"
+                    .to_string(),
                 args: Vec::new(),
                 env: HashMap::new(),
                 working_dir: None,
@@ -866,8 +871,7 @@ mod tests {
         }
         "#;
 
-        let settings: HooksFlat =
-            serde_json::from_str(content).expect("parse flat settings");
+        let settings: HooksFlat = serde_json::from_str(content).expect("parse flat settings");
         assert!(settings.hooks.contains_key("UserPromptSubmit"));
         assert!(settings.hooks.contains_key("PreToolUse"));
     }
@@ -976,7 +980,8 @@ mod tests {
             "PreToolUse".to_string(),
             vec![
                 HookCommand {
-                    command: "printf '{\"decision\":\"block\",\"reason\":\"Bash blocked\"}'".to_string(),
+                    command: "printf '{\"decision\":\"block\",\"reason\":\"Bash blocked\"}'"
+                        .to_string(),
                     args: Vec::new(),
                     env: HashMap::new(),
                     working_dir: None,
@@ -1037,7 +1042,12 @@ mod tests {
     }
 
     #[cfg(not(windows))]
-    fn shell_hook(command: &str, matcher: Option<&str>, continue_on_error: bool, timeout_ms: Option<u64>) -> HookCommand {
+    fn shell_hook(
+        command: &str,
+        matcher: Option<&str>,
+        continue_on_error: bool,
+        timeout_ms: Option<u64>,
+    ) -> HookCommand {
         HookCommand {
             command: command.to_string(),
             args: Vec::new(),
@@ -1068,7 +1078,12 @@ mod tests {
     async fn hook_explicit_approve_sets_decision_flag() {
         let manager = manager_with_hooks(
             HookEvent::SessionStart,
-            vec![shell_hook("echo '{\"decision\":\"approve\"}'", None, false, None)],
+            vec![shell_hook(
+                "echo '{\"decision\":\"approve\"}'",
+                None,
+                false,
+                None,
+            )],
         );
 
         let decision = manager.run_session_start(None, "model").await.unwrap();
@@ -1103,7 +1118,10 @@ mod tests {
             vec![shell_hook("exit 0", None, false, None)],
         );
 
-        let decision = manager.run_post_message("done", None, "model").await.unwrap();
+        let decision = manager
+            .run_post_message("done", None, "model")
+            .await
+            .unwrap();
 
         assert_eq!(decision.action, HookAction::Continue);
         assert!(!decision.explicit_decision);
@@ -1122,7 +1140,11 @@ mod tests {
             .await;
 
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("exit code: 3") || err.contains("status"), "error: {}", err);
+        assert!(
+            err.contains("exit code: 3") || err.contains("status"),
+            "error: {}",
+            err
+        );
     }
 
     #[cfg(not(windows))]
@@ -1178,7 +1200,12 @@ mod tests {
     async fn matcher_matching_is_case_insensitive() {
         let manager = manager_with_hooks(
             HookEvent::PermissionRequest,
-            vec![shell_hook("echo '{\"decision\":\"approve\"}'", Some("BASH"), false, None)],
+            vec![shell_hook(
+                "echo '{\"decision\":\"approve\"}'",
+                Some("BASH"),
+                false,
+                None,
+            )],
         );
 
         let decision = manager
@@ -1186,7 +1213,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(decision.explicit_decision, "matcher should match case-insensitively");
+        assert!(
+            decision.explicit_decision,
+            "matcher should match case-insensitively"
+        );
     }
 
     #[test]
@@ -1227,7 +1257,10 @@ mod tests {
         let hooks = manager.list_hooks();
 
         assert_eq!(hooks.len(), 2);
-        assert_eq!(hooks[0].event, "PreToolUse", "hooks should be sorted by event");
+        assert_eq!(
+            hooks[0].event, "PreToolUse",
+            "hooks should be sorted by event"
+        );
         assert_eq!(hooks[1].event, "Stop");
         let stop = &hooks[1];
         assert_eq!(stop.command, "echo stop");

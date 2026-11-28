@@ -358,10 +358,8 @@ impl Agent {
             let api_key = crate::config::provider_default_api_key(Provider::OpenRouter);
 
             if !api_key.is_empty() {
-                let openrouter_client = crate::openrouter::OpenRouterClient::new(
-                    api_key,
-                    self.base_url.clone(),
-                );
+                let openrouter_client =
+                    crate::openrouter::OpenRouterClient::new(api_key, self.base_url.clone());
 
                 match openrouter_client.fetch_models().await {
                     Ok(models) => {
@@ -2094,9 +2092,16 @@ mod tests {
         };
 
         // Unread file: Edit, MultiEdit and overwriting Write are refused.
-        let result = agent.execute_tool_internal(&edit("alpha", "ALPHA")).await.unwrap();
+        let result = agent
+            .execute_tool_internal(&edit("alpha", "ALPHA"))
+            .await
+            .unwrap();
         assert!(result.is_error);
-        assert!(result.content.contains("have not read"), "{}", result.content);
+        assert!(
+            result.content.contains("have not read"),
+            "{}",
+            result.content
+        );
         let result = agent
             .execute_tool_internal(&tool_call(
                 "Write",
@@ -2113,7 +2118,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!read.is_error, "{}", read.content);
-        let result = agent.execute_tool_internal(&edit("alpha", "ALPHA")).await.unwrap();
+        let result = agent
+            .execute_tool_internal(&edit("alpha", "ALPHA"))
+            .await
+            .unwrap();
         assert!(!result.is_error, "{}", result.content);
         let result = agent
             .execute_tool_internal(&tool_call(
@@ -2127,9 +2135,16 @@ mod tests {
 
         // A change made outside the agent invalidates the read.
         std::fs::write(&path, "changed\n").unwrap();
-        let result = agent.execute_tool_internal(&edit("changed", "x")).await.unwrap();
+        let result = agent
+            .execute_tool_internal(&edit("changed", "x"))
+            .await
+            .unwrap();
         assert!(result.is_error);
-        assert!(result.content.contains("changed since"), "{}", result.content);
+        assert!(
+            result.content.contains("changed since"),
+            "{}",
+            result.content
+        );
 
         // New files can be created without a read.
         let new_path = dir.path().join("new.txt");

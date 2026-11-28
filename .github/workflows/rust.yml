@@ -7,6 +7,20 @@ on:
   pull_request:
 
 jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cargo fmt check
+        run: cargo fmt --all -- --check
+
   build-test:
     runs-on: ubuntu-latest
     steps:

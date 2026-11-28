@@ -286,7 +286,12 @@ mod tests {
         let mut manager = SubagentManager::new_with_dir(dir.clone()).unwrap();
 
         let config = manager
-            .create_subagent("reviewer", "Review code", vec!["read_file".to_string()], vec![])
+            .create_subagent(
+                "reviewer",
+                "Review code",
+                vec!["read_file".to_string()],
+                vec![],
+            )
             .await
             .unwrap();
 
@@ -294,7 +299,10 @@ mod tests {
         assert_eq!(manager.list_subagents().len(), 1);
         assert_eq!(manager.get_subagent("reviewer").unwrap().name, "reviewer");
         assert_eq!(config.system_prompt, "Review code");
-        assert_eq!(config.allowed_tools, HashSet::from(["read_file".to_string()]));
+        assert_eq!(
+            config.allowed_tools,
+            HashSet::from(["read_file".to_string()])
+        );
         drop(temp);
     }
 

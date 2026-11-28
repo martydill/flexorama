@@ -1268,7 +1268,10 @@ mod tests {
 
         assert_eq!(result, None);
         assert!(
-            !manager.get_security().allowed_commands.contains("git status"),
+            !manager
+                .get_security()
+                .allowed_commands
+                .contains("git status"),
             "handler must not run when ask_for_permission is false"
         );
     }
@@ -1282,7 +1285,10 @@ mod tests {
 
         assert_eq!(result, Some(false));
         assert!(
-            !manager.get_security().allowed_commands.contains("git status"),
+            !manager
+                .get_security()
+                .allowed_commands
+                .contains("git status"),
             "this-time-only grants must not persist"
         );
     }
@@ -1307,7 +1313,10 @@ mod tests {
         let mut manager = bash_manager(&[], &[], true);
         manager.set_permission_handler(Some(bash_handler(Some(2))));
 
-        let result = manager.ask_permission("cargo build --release").await.unwrap();
+        let result = manager
+            .ask_permission("cargo build --release")
+            .await
+            .unwrap();
 
         assert_eq!(result, Some(true));
         assert_eq!(

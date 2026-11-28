@@ -217,7 +217,11 @@ mod tests {
         let tools = get_builtin_tools();
 
         for tool in &tools {
-            assert!(!tool.description.is_empty(), "{} has empty description", tool.name);
+            assert!(
+                !tool.description.is_empty(),
+                "{} has empty description",
+                tool.name
+            );
             assert_eq!(
                 tool.input_schema.get("type").and_then(|v| v.as_str()),
                 Some("object"),

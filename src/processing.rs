@@ -43,14 +43,20 @@ pub fn create_streaming_renderer(
 
         // Clear spinner on first chunk
         if let Some(ref spinner) = spinner_for_callback {
-            if spinner_started.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if spinner_started
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 spinner.finish_and_clear();
             }
         }
 
         // Stop thinking indicator on TUI on first chunk
         if let Some(ref tui) = tui_for_callback {
-            if spinner_started.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if spinner_started
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 tui.stop_thinking();
             }
         }

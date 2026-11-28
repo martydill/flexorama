@@ -13,7 +13,11 @@ pub fn format_diff(path: &str, old_content: &str, new_content: &str) -> String {
     let mut result = String::new();
 
     // Add header with file path
-    result.push_str(&format!("{} {}", "Changes in".cyan().bold(), path.white().bold()));
+    result.push_str(&format!(
+        "{} {}",
+        "Changes in".cyan().bold(),
+        path.white().bold()
+    ));
     result.push('\n');
 
     // Process each diff operation
@@ -22,12 +26,26 @@ pub fn format_diff(path: &str, old_content: &str, new_content: &str) -> String {
 
     for op in diff.ops() {
         match op {
-            similar::DiffOp::Equal { old_index: _, new_index: _, len: _ } => {
+            similar::DiffOp::Equal {
+                old_index: _,
+                new_index: _,
+                len: _,
+            } => {
                 // Skip equal ranges in diff output (reduces noise)
             }
-            similar::DiffOp::Delete { old_index, old_len, new_index } => {
+            similar::DiffOp::Delete {
+                old_index,
+                old_len,
+                new_index,
+            } => {
                 // Add hunk header
-                let hunk_header = format!("@@ -{},{} +{},{} @@", old_index + 1, old_len, new_index + 1, 0);
+                let hunk_header = format!(
+                    "@@ -{},{} +{},{} @@",
+                    old_index + 1,
+                    old_len,
+                    new_index + 1,
+                    0
+                );
                 result.push_str(&hunk_header.dimmed().to_string());
                 result.push('\n');
 
@@ -39,9 +57,19 @@ pub fn format_diff(path: &str, old_content: &str, new_content: &str) -> String {
                     }
                 }
             }
-            similar::DiffOp::Insert { old_index, new_index, new_len } => {
+            similar::DiffOp::Insert {
+                old_index,
+                new_index,
+                new_len,
+            } => {
                 // Add hunk header
-                let hunk_header = format!("@@ -{},{} +{},{} @@", old_index + 1, 0, new_index + 1, new_len);
+                let hunk_header = format!(
+                    "@@ -{},{} +{},{} @@",
+                    old_index + 1,
+                    0,
+                    new_index + 1,
+                    new_len
+                );
                 result.push_str(&hunk_header.dimmed().to_string());
                 result.push('\n');
 
@@ -53,9 +81,20 @@ pub fn format_diff(path: &str, old_content: &str, new_content: &str) -> String {
                     }
                 }
             }
-            similar::DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+            similar::DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
                 // Add hunk header
-                let hunk_header = format!("@@ -{},{} +{},{} @@", old_index + 1, old_len, new_index + 1, new_len);
+                let hunk_header = format!(
+                    "@@ -{},{} +{},{} @@",
+                    old_index + 1,
+                    old_len,
+                    new_index + 1,
+                    new_len
+                );
                 result.push_str(&hunk_header.dimmed().to_string());
                 result.push('\n');
 
@@ -89,7 +128,11 @@ pub fn format_write_diff(path: &str, new_content: &str) -> String {
     let mut result = String::new();
 
     // Add header
-    result.push_str(&format!("{} {}", "New file".cyan().bold(), path.white().bold()));
+    result.push_str(&format!(
+        "{} {}",
+        "New file".cyan().bold(),
+        path.white().bold()
+    ));
     result.push('\n');
     result.push_str(&format!("{} bytes", new_content.len()).dimmed().to_string());
     result.push('\n');
@@ -105,7 +148,12 @@ pub fn format_write_diff(path: &str, new_content: &str) -> String {
             result.push('\n');
         }
         if new_content.lines().count() > 10 {
-            result.push_str(&format!("+ ... ({} more lines)", new_content.lines().count() - 10).green().dimmed().to_string());
+            result.push_str(
+                &format!("+ ... ({} more lines)", new_content.lines().count() - 10)
+                    .green()
+                    .dimmed()
+                    .to_string(),
+            );
             result.push('\n');
         }
     }

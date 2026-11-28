@@ -13,10 +13,19 @@ pub fn is_first_run() -> bool {
 /// Display welcome banner
 fn display_welcome() {
     println!();
-    println!("{}", "═══════════════════════════════════════════════════".cyan());
+    println!(
+        "{}",
+        "═══════════════════════════════════════════════════".cyan()
+    );
     println!("{}", "  Welcome to Flexorama!".green().bold());
-    println!("{}", "  AI-powered agent for code and task automation".white());
-    println!("{}", "═══════════════════════════════════════════════════".cyan());
+    println!(
+        "{}",
+        "  AI-powered agent for code and task automation".white()
+    );
+    println!(
+        "{}",
+        "═══════════════════════════════════════════════════".cyan()
+    );
     println!();
     println!("Let's configure your AI provider.");
     println!();
@@ -71,7 +80,10 @@ pub async fn run_setup_wizard() -> Result<Config> {
     let api_key = if provider == Provider::OpenRouter {
         println!();
         println!("{}", "OpenRouter API Key:".white().bold());
-        println!("Get your API key from: {}", "https://openrouter.ai/keys".cyan().underline());
+        println!(
+            "Get your API key from: {}",
+            "https://openrouter.ai/keys".cyan().underline()
+        );
         println!();
 
         let key: String = Input::with_theme(&theme)
@@ -100,15 +112,24 @@ pub async fn run_setup_wizard() -> Result<Config> {
         println!("2. {} on the command line:", "Command line flag".cyan());
         println!("   flexorama -k your-api-key -m \"your message\"");
         println!();
-        println!("3. {} in your shell profile:", "Environment variable".cyan());
+        println!(
+            "3. {} in your shell profile:",
+            "Environment variable".cyan()
+        );
         println!("   Add to ~/.zshrc or ~/.bashrc:");
         println!("   echo 'export {}=your-api-key' >> ~/.zshrc", env_var_name);
         println!();
     }
 
     if provider == Provider::Ollama {
-        println!("{}", "Ollama runs locally and doesn't require an API key.".yellow());
-        println!("Install Ollama from: {}", "https://ollama.com/download".cyan().underline());
+        println!(
+            "{}",
+            "Ollama runs locally and doesn't require an API key.".yellow()
+        );
+        println!(
+            "Install Ollama from: {}",
+            "https://ollama.com/download".cyan().underline()
+        );
         println!();
     }
 
@@ -118,7 +139,10 @@ pub async fn run_setup_wizard() -> Result<Config> {
 
     // For OpenRouter, fetch dynamic models if API key was provided
     let models = if provider == Provider::OpenRouter && !api_key.is_empty() {
-        println!("{}", "Fetching available models from OpenRouter...".dimmed());
+        println!(
+            "{}",
+            "Fetching available models from OpenRouter...".dimmed()
+        );
         let base_url = crate::config::provider_default_base_url(provider);
         let fetched_models = crate::config::fetch_openrouter_models(&api_key, &base_url).await;
         if fetched_models.len() > OpenRouterClient::fallback_models().len() {
@@ -129,7 +153,10 @@ pub async fn run_setup_wizard() -> Result<Config> {
         fetched_models
     } else if provider == Provider::OpenRouter {
         // No API key provided, use fallback models
-        println!("{}", "Using fallback models (provide API key for full list)".dimmed());
+        println!(
+            "{}",
+            "Using fallback models (provide API key for full list)".dimmed()
+        );
         crate::config::provider_models(provider)
             .iter()
             .map(|s| s.to_string())
@@ -142,10 +169,7 @@ pub async fn run_setup_wizard() -> Result<Config> {
     };
 
     let default_model = crate::config::provider_default_model(provider);
-    let default_index = models
-        .iter()
-        .position(|m| m == &default_model)
-        .unwrap_or(0);
+    let default_index = models.iter().position(|m| m == &default_model).unwrap_or(0);
 
     let model_selection = Select::with_theme(&theme)
         .items(&models)
@@ -160,9 +184,16 @@ pub async fn run_setup_wizard() -> Result<Config> {
     println!("  Model: {}", selected_model.cyan());
 
     if provider == Provider::OpenRouter && !api_key.is_empty() {
-        println!("  API Key: {} (set {} environment variable to use this key)", "Provided during setup".green(), env_var_name);
+        println!(
+            "  API Key: {} (set {} environment variable to use this key)",
+            "Provided during setup".green(),
+            env_var_name
+        );
     } else {
-        println!("  API Key: Set via {} environment variable or -k flag", env_var_name);
+        println!(
+            "  API Key: Set via {} environment variable or -k flag",
+            env_var_name
+        );
     }
     println!();
 
@@ -176,12 +207,21 @@ pub async fn run_setup_wizard() -> Result<Config> {
     };
 
     config.save(None).await?;
-    println!("✓ Configuration saved to: {}", config.path().display().to_string().cyan());
+    println!(
+        "✓ Configuration saved to: {}",
+        config.path().display().to_string().cyan()
+    );
 
     println!();
-    println!("{}", "═══════════════════════════════════════════════════".cyan());
+    println!(
+        "{}",
+        "═══════════════════════════════════════════════════".cyan()
+    );
     println!("{}", "  Setup complete!".green().bold());
-    println!("{}", "═══════════════════════════════════════════════════".cyan());
+    println!(
+        "{}",
+        "═══════════════════════════════════════════════════".cyan()
+    );
     println!();
 
     Ok(config)

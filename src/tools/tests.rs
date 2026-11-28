@@ -46,10 +46,7 @@ async fn Read_success_and_error() {
     assert!(result.content.contains("hello world"));
 
     let missing_path = temp.path().join("missing.txt");
-    let call = make_call(
-        "Read",
-        json!({ "path": missing_path.to_string_lossy() }),
-    );
+    let call = make_call("Read", json!({ "path": missing_path.to_string_lossy() }));
     let result = read_file(&call).await.unwrap();
     assert!(result.is_error);
     assert!(result.content.contains("Error opening file"));
@@ -62,15 +59,9 @@ async fn MultiRead_reads_multiple_files_successfully() {
     let file2 = temp.path().join("file2.txt");
     let file3 = temp.path().join("file3.txt");
 
-    tokio::fs::write(&file1, "content of file 1")
-        .await
-        .unwrap();
-    tokio::fs::write(&file2, "content of file 2")
-        .await
-        .unwrap();
-    tokio::fs::write(&file3, "content of file 3")
-        .await
-        .unwrap();
+    tokio::fs::write(&file1, "content of file 1").await.unwrap();
+    tokio::fs::write(&file2, "content of file 2").await.unwrap();
+    tokio::fs::write(&file3, "content of file 3").await.unwrap();
 
     let call = make_call(
         "MultiRead",
@@ -138,9 +129,7 @@ async fn MultiRead_handles_partial_success() {
     let existing_file = temp.path().join("exists.txt");
     let missing_file = temp.path().join("missing.txt");
 
-    tokio::fs::write(&existing_file, "I exist!")
-        .await
-        .unwrap();
+    tokio::fs::write(&existing_file, "I exist!").await.unwrap();
 
     let call = make_call(
         "MultiRead",
@@ -183,12 +172,8 @@ async fn MultiRead_handles_unicode_content() {
     let file1 = temp.path().join("unicode1.txt");
     let file2 = temp.path().join("unicode2.txt");
 
-    tokio::fs::write(&file1, "Hello 世界 🌍")
-        .await
-        .unwrap();
-    tokio::fs::write(&file2, "Привет мир 🚀")
-        .await
-        .unwrap();
+    tokio::fs::write(&file1, "Hello 世界 🌍").await.unwrap();
+    tokio::fs::write(&file2, "Привет мир 🚀").await.unwrap();
 
     let call = make_call(
         "MultiRead",
@@ -626,10 +611,7 @@ async fn Read_rejects_parent_traversal() {
 #[tokio::test]
 async fn Read_rejects_absolute_outside_project() {
     let outside_path = std::env::temp_dir().join("flexorama-outside.txt");
-    let call = make_call(
-        "Read",
-        json!({ "path": outside_path.to_string_lossy() }),
-    );
+    let call = make_call("Read", json!({ "path": outside_path.to_string_lossy() }));
     let result = read_file(&call).await.unwrap();
     assert!(result.is_error);
     assert!(result.content.contains("Invalid path"));
@@ -1331,9 +1313,9 @@ fn deny_file_permissions() -> FileSecurityManager {
         enabled: true,
         allow_all_session: false,
     });
-    manager.set_permission_handler(Some(std::sync::Arc::new(
-        move |_prompt| Box::pin(async move { Some(2) }),
-    )));
+    manager.set_permission_handler(Some(std::sync::Arc::new(move |_prompt| {
+        Box::pin(async move { Some(2) })
+    })));
     manager
 }
 
@@ -1358,7 +1340,9 @@ async fn delete_file_removes_directories_recursively() {
     let temp = temp_dir();
     let dir_path = temp.path().join("tree/inner");
     tokio::fs::create_dir_all(&dir_path).await.unwrap();
-    tokio::fs::write(dir_path.join("leaf.txt"), "data").await.unwrap();
+    tokio::fs::write(dir_path.join("leaf.txt"), "data")
+        .await
+        .unwrap();
 
     let mut manager = new_file_security_manager();
     let call = make_call("delete_file", json!({ "path": dir_path.to_string_lossy() }));
@@ -1389,7 +1373,10 @@ async fn delete_file_denied_by_permission_prompt_keeps_file() {
     tokio::fs::write(&file_path, "keep me").await.unwrap();
 
     let mut manager = deny_file_permissions();
-    let call = make_call("delete_file", json!({ "path": file_path.to_string_lossy() }));
+    let call = make_call(
+        "delete_file",
+        json!({ "path": file_path.to_string_lossy() }),
+    );
     let result = delete_file(&call, &mut manager, false).await.unwrap();
 
     assert!(result.is_error);
@@ -1414,7 +1401,10 @@ async fn write_file_yolo_mode_bypasses_permission_prompt() {
     let result = write_file(&call, &mut manager, true).await.unwrap();
 
     assert!(!result.is_error);
-    assert_eq!(tokio::fs::read_to_string(&file_path).await.unwrap(), "written");
+    assert_eq!(
+        tokio::fs::read_to_string(&file_path).await.unwrap(),
+        "written"
+    );
 }
 
 #[tokio::test]
@@ -1440,7 +1430,10 @@ async fn create_directory_creates_nested_paths_and_reports_existing() {
     let nested = temp.path().join("level1/level2/level3");
 
     let mut manager = new_file_security_manager();
-    let call = make_call("create_directory", json!({ "path": nested.to_string_lossy() }));
+    let call = make_call(
+        "create_directory",
+        json!({ "path": nested.to_string_lossy() }),
+    );
     let result = create_directory(&call, &mut manager, false).await.unwrap();
     assert!(!result.is_error);
     assert!(nested.is_dir());
@@ -1456,7 +1449,10 @@ async fn create_directory_denied_by_permission_prompt() {
     let target = temp.path().join("denied-dir");
 
     let mut manager = deny_file_permissions();
-    let call = make_call("create_directory", json!({ "path": target.to_string_lossy() }));
+    let call = make_call(
+        "create_directory",
+        json!({ "path": target.to_string_lossy() }),
+    );
     let result = create_directory(&call, &mut manager, false).await.unwrap();
 
     assert!(result.is_error);
@@ -1509,9 +1505,9 @@ async fn bash_requires_permission_prompt_and_denies_on_rejection() {
 async fn bash_allow_with_allowlist_persists_and_notes_update() {
     let mut manager = require_bash_permissions();
     // Selection 1 = allow and add to allowlist
-    manager.set_permission_handler(Some(std::sync::Arc::new(
-        move |_prompt| Box::pin(async move { Some(1) }),
-    )));
+    manager.set_permission_handler(Some(std::sync::Arc::new(move |_prompt| {
+        Box::pin(async move { Some(1) })
+    })));
 
     let call = make_call("Bash", json!({ "command": "echo saved" }));
     let result = bash(&call, &mut manager, false).await.unwrap();
@@ -1520,7 +1516,10 @@ async fn bash_allow_with_allowlist_persists_and_notes_update() {
     assert!(result.content.contains("Exit code: 0"));
     assert!(result.content.contains("added to your allowlist"));
     assert!(
-        manager.get_security().allowed_commands.contains("echo saved"),
+        manager
+            .get_security()
+            .allowed_commands
+            .contains("echo saved"),
         "command should be persisted to the allowlist"
     );
 }
@@ -1536,7 +1535,10 @@ async fn bash_reports_stderr_and_failure_exit_codes() {
         enabled: true,
     });
 
-    let call = make_call("Bash", json!({ "command": "sh -c 'echo out; echo err >&2; exit 4'" }));
+    let call = make_call(
+        "Bash",
+        json!({ "command": "sh -c 'echo out; echo err >&2; exit 4'" }),
+    );
     let result = bash(&call, &mut manager, false).await.unwrap();
 
     assert!(result.is_error);
@@ -1559,10 +1561,20 @@ async fn write_file_at(root: &std::path::Path, rel: &str, contents: &[u8]) {
 #[tokio::test]
 async fn search_in_files_respects_gitignore_and_skips_hidden() {
     let temp = temp_dir();
-    write_file_at(temp.path(), ".gitignore", b"target/\nnode_modules/\n*.log\n").await;
+    write_file_at(
+        temp.path(),
+        ".gitignore",
+        b"target/\nnode_modules/\n*.log\n",
+    )
+    .await;
     write_file_at(temp.path(), "src/main.rs", b"needle in src\n").await;
     write_file_at(temp.path(), "target/debug/out.rs", b"needle in target\n").await;
-    write_file_at(temp.path(), "node_modules/pkg/index.js", b"needle in deps\n").await;
+    write_file_at(
+        temp.path(),
+        "node_modules/pkg/index.js",
+        b"needle in deps\n",
+    )
+    .await;
     write_file_at(temp.path(), "app.log", b"needle in log\n").await;
     write_file_at(temp.path(), ".hidden/secret.txt", b"needle hidden\n").await;
 
@@ -1572,7 +1584,11 @@ async fn search_in_files_respects_gitignore_and_skips_hidden() {
     );
     let result = search_in_files(&call).await.unwrap();
     assert!(!result.is_error, "{}", result.content);
-    assert!(result.content.contains("Found 1 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 1 matches"),
+        "{}",
+        result.content
+    );
     assert!(result.content.contains("main.rs:1: needle in src"));
     assert!(!result.content.contains("target"));
     assert!(!result.content.contains("node_modules"));
@@ -1589,7 +1605,11 @@ async fn search_in_files_respects_gitignore_and_skips_hidden() {
         }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 5 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 5 matches"),
+        "{}",
+        result.content
+    );
 }
 
 #[tokio::test]
@@ -1603,26 +1623,46 @@ async fn search_in_files_skips_binary_files() {
         json!({ "path": temp.path().to_string_lossy(), "query": "needle" }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 1 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 1 matches"),
+        "{}",
+        result.content
+    );
     assert!(!result.content.contains("blob.bin"));
 }
 
 #[tokio::test]
 async fn search_in_files_supports_regex_literal_and_case() {
     let temp = temp_dir();
-    write_file_at(temp.path(), "a.rs", b"fn foo() {}\nfn bar() {}\nFN BAZ\nlet x = foo(1);\n").await;
+    write_file_at(
+        temp.path(),
+        "a.rs",
+        b"fn foo() {}\nfn bar() {}\nFN BAZ\nlet x = foo(1);\n",
+    )
+    .await;
     let root = temp.path().to_string_lossy().to_string();
 
-    let call = make_call("search_in_files", json!({ "path": root, "query": r"^fn \w+\(" }));
+    let call = make_call(
+        "search_in_files",
+        json!({ "path": root, "query": r"^fn \w+\(" }),
+    );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 2 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 2 matches"),
+        "{}",
+        result.content
+    );
 
     let call = make_call(
         "search_in_files",
         json!({ "path": root, "query": "^fn ", "case_insensitive": true }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 3 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 3 matches"),
+        "{}",
+        result.content
+    );
 
     // An invalid regex is reported, and literal mode handles it.
     let call = make_call("search_in_files", json!({ "path": root, "query": "foo(" }));
@@ -1636,7 +1676,11 @@ async fn search_in_files_supports_regex_literal_and_case() {
     );
     let result = search_in_files(&call).await.unwrap();
     assert!(!result.is_error);
-    assert!(result.content.contains("Found 2 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 2 matches"),
+        "{}",
+        result.content
+    );
 }
 
 #[tokio::test]
@@ -1653,7 +1697,11 @@ async fn search_in_files_filters_by_glob_and_file_type() {
         json!({ "path": root, "query": "needle", "file_type": "rust" }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 2 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 2 matches"),
+        "{}",
+        result.content
+    );
     assert!(!result.content.contains("app.js"));
 
     let call = make_call(
@@ -1661,7 +1709,11 @@ async fn search_in_files_filters_by_glob_and_file_type() {
         json!({ "path": root, "query": "needle", "glob": ["*.rs", "!*_test.rs"] }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 1 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 1 matches"),
+        "{}",
+        result.content
+    );
     assert!(result.content.contains("lib.rs"));
     assert!(!result.content.contains("lib_test.rs"));
 
@@ -1677,7 +1729,12 @@ async fn search_in_files_filters_by_glob_and_file_type() {
 #[tokio::test]
 async fn search_in_files_shows_context_lines() {
     let temp = temp_dir();
-    write_file_at(temp.path(), "f.txt", b"one\ntwo\nneedle\nfour\nfive\nsix\nseven\nneedle\n").await;
+    write_file_at(
+        temp.path(),
+        "f.txt",
+        b"one\ntwo\nneedle\nfour\nfive\nsix\nseven\nneedle\n",
+    )
+    .await;
     let call = make_call(
         "search_in_files",
         json!({ "path": temp.path().to_string_lossy(), "query": "needle", "context": 1 }),
@@ -1702,7 +1759,11 @@ async fn search_in_files_shows_context_lines() {
         }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("f.txt-1- one"), "{}", result.content);
+    assert!(
+        result.content.contains("f.txt-1- one"),
+        "{}",
+        result.content
+    );
     assert!(!result.content.contains("four"), "{}", result.content);
 }
 
@@ -1719,7 +1780,11 @@ async fn search_in_files_output_modes() {
         json!({ "path": root, "query": "needle", "output_mode": "files_with_matches" }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 2 files matching"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 2 files matching"),
+        "{}",
+        result.content
+    );
     let a = temp.path().join("a.txt").to_string_lossy().to_string();
     assert!(result.content.lines().any(|l| l == a), "{}", result.content);
     assert!(!result.content.contains("c.txt"));
@@ -1730,7 +1795,11 @@ async fn search_in_files_output_modes() {
         json!({ "path": root, "query": "needle", "output_mode": "count" }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 3 matches in 2 files"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 3 matches in 2 files"),
+        "{}",
+        result.content
+    );
     assert!(result.content.contains("a.txt: 2"), "{}", result.content);
     assert!(result.content.contains("b.txt: 1"), "{}", result.content);
 
@@ -1752,7 +1821,11 @@ async fn search_in_files_truncates_at_max_results() {
         json!({ "path": temp.path().to_string_lossy(), "query": "needle", "max_results": 5 }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 5 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 5 matches"),
+        "{}",
+        result.content
+    );
     assert!(result.content.contains("truncated after 5 matches"));
     assert!(!result.content.contains("b.txt"));
 }
@@ -1767,7 +1840,11 @@ async fn search_in_files_searches_single_file() {
         json!({ "path": temp.path().join("one.txt").to_string_lossy(), "query": "needle" }),
     );
     let result = search_in_files(&call).await.unwrap();
-    assert!(result.content.contains("Found 1 matches"), "{}", result.content);
+    assert!(
+        result.content.contains("Found 1 matches"),
+        "{}",
+        result.content
+    );
     assert!(result.content.contains("one.txt:2: needle"));
 }
 
@@ -1786,22 +1863,41 @@ async fn glob_respects_gitignore_and_hidden() {
     let result = glob_files(&call).await.unwrap();
     assert!(result.content.contains("main.rs"), "{}", result.content);
     assert!(!result.content.contains("target"), "{}", result.content);
-    assert!(!result.content.contains("node_modules"), "{}", result.content);
-    assert!(result.content.contains("Total: 1 items found"), "{}", result.content);
+    assert!(
+        !result.content.contains("node_modules"),
+        "{}",
+        result.content
+    );
+    assert!(
+        result.content.contains("Total: 1 items found"),
+        "{}",
+        result.content
+    );
 
     let call = make_call(
         "glob",
         json!({ "pattern": "**/*.rs", "base_path": base, "no_ignore": true }),
     );
     let result = glob_files(&call).await.unwrap();
-    assert!(result.content.contains("Total: 3 items found"), "{}", result.content);
+    assert!(
+        result.content.contains("Total: 3 items found"),
+        "{}",
+        result.content
+    );
 
     // Hidden entries are skipped by default but found when the pattern names them.
     let call = make_call("glob", json!({ "pattern": "**/*.yml", "base_path": base }));
     let result = glob_files(&call).await.unwrap();
-    assert!(result.content.contains("No files found"), "{}", result.content);
+    assert!(
+        result.content.contains("No files found"),
+        "{}",
+        result.content
+    );
 
-    let call = make_call("glob", json!({ "pattern": ".github/**/*.yml", "base_path": base }));
+    let call = make_call(
+        "glob",
+        json!({ "pattern": ".github/**/*.yml", "base_path": base }),
+    );
     let result = glob_files(&call).await.unwrap();
     assert!(result.content.contains("ci.yml"), "{}", result.content);
 

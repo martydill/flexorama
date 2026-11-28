@@ -4,7 +4,11 @@ fn main() {
     // Simulate colored diff output
     println!("\n{}", "Example: Edit tool diff output".bold());
     println!("-------------------");
-    println!("{} {}", "Changes in".cyan().bold(), "src/main.rs".white().bold());
+    println!(
+        "{} {}",
+        "Changes in".cyan().bold(),
+        "src/main.rs".white().bold()
+    );
     println!("{}", "@@ -1,3 +1,3 @@".dimmed());
     println!("{}", "fn main() {".red());
     println!("{}", "-     println!(\"Hello\");".red());
@@ -13,7 +17,11 @@ fn main() {
 
     println!("\n{}", "Example: Write tool diff output".bold());
     println!("--------------------");
-    println!("{} {}", "New file".cyan().bold(), "src/new.rs".white().bold());
+    println!(
+        "{} {}",
+        "New file".cyan().bold(),
+        "src/new.rs".white().bold()
+    );
     println!("{}", "20 bytes".dimmed());
     println!();
     println!("{}", "Preview (first 10 lines):".dimmed());

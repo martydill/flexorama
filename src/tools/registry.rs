@@ -223,7 +223,10 @@ mod tests {
         let metadata = registry.get_metadata("custom").expect("registered tool");
         assert_eq!(metadata.icon, "🧪");
         assert!(metadata.readonly);
-        assert!(matches!(metadata.display_format, DisplayFormat::File { show_size: true }));
+        assert!(matches!(
+            metadata.display_format,
+            DisplayFormat::File { show_size: true }
+        ));
 
         assert!(registry.is_readonly("custom"));
         assert_eq!(registry.get_all_tools().count(), 1);

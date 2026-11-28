@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use log::{debug, info};
 use serde::Serialize;
-use sqlx::{Row, SqlitePool, AssertSqlSafe};
+use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use std::path::PathBuf;
 use std::str::FromStr;
 use uuid::Uuid;

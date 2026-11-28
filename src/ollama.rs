@@ -272,9 +272,12 @@ impl OllamaClient {
             effort,
             false,
         );
-        let parsed: OllamaResponse =
-            transport::send_for_json(self.chat_request(&request), ERROR_PREFIX, &cancellation_flag)
-                .await?;
+        let parsed: OllamaResponse = transport::send_for_json(
+            self.chat_request(&request),
+            ERROR_PREFIX,
+            &cancellation_flag,
+        )
+        .await?;
 
         debug!("Parsed response: {:?}", parsed);
         let anthropic_response = self.map_response(parsed);
@@ -307,8 +310,12 @@ impl OllamaClient {
             effort,
             true,
         );
-        let response =
-            transport::send(self.chat_request(&request), ERROR_PREFIX, &cancellation_flag).await?;
+        let response = transport::send(
+            self.chat_request(&request),
+            ERROR_PREFIX,
+            &cancellation_flag,
+        )
+        .await?;
 
         let mut content = String::new();
         let mut tool_calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
@@ -945,8 +952,7 @@ mod tests {
 
     #[test]
     fn test_parse_stream_chunk_with_message_thinking() {
-        let json =
-            r#"{"message":{"role":"assistant","content":"","thinking":"step by step","tool_calls":null},"done":false}"#;
+        let json = r#"{"message":{"role":"assistant","content":"","thinking":"step by step","tool_calls":null},"done":false}"#;
         let chunk = parse_stream_chunk(json).unwrap();
 
         assert_eq!(chunk.content, "");
@@ -957,7 +963,8 @@ mod tests {
 
     #[test]
     fn test_parse_stream_chunk_with_message_shape() {
-        let json = r#"{"message":{"role":"assistant","content":"hello","tool_calls":null},"done":false}"#;
+        let json =
+            r#"{"message":{"role":"assistant","content":"hello","tool_calls":null},"done":false}"#;
         let chunk = parse_stream_chunk(json).unwrap();
 
         assert_eq!(chunk.content, "hello");
@@ -1137,7 +1144,16 @@ mod tests {
             role: "user".to_string(),
             content: vec![ContentBlock::text("Hi".to_string())],
         }];
-        let request = client.build_request("llama2", messages, &[], 1000, 0.7, None, crate::config::EffortLevel::default(), false);
+        let request = client.build_request(
+            "llama2",
+            messages,
+            &[],
+            1000,
+            0.7,
+            None,
+            crate::config::EffortLevel::default(),
+            false,
+        );
 
         assert_eq!(request.model, "llama2");
         assert_eq!(request.messages.len(), 1);
@@ -1157,7 +1173,16 @@ mod tests {
             content: vec![ContentBlock::text("Hi".to_string())],
         }];
         let system = "You are helpful".to_string();
-        let request = client.build_request("llama2", messages, &[], 1000, 0.5, Some(&system), crate::config::EffortLevel::default(), true);
+        let request = client.build_request(
+            "llama2",
+            messages,
+            &[],
+            1000,
+            0.5,
+            Some(&system),
+            crate::config::EffortLevel::default(),
+            true,
+        );
 
         assert_eq!(request.messages.len(), 2);
         assert_eq!(request.messages[0].role, "system");
@@ -1261,10 +1286,8 @@ mod streaming_tests {
 
     #[test]
     fn parse_stream_chunk_reads_delta_form() {
-        let parsed = parse_stream_chunk(
-            r#"{"delta":{"content":"chunk","thinking":"hmm"}}"#,
-        )
-        .unwrap();
+        let parsed =
+            parse_stream_chunk(r#"{"delta":{"content":"chunk","thinking":"hmm"}}"#).unwrap();
 
         assert_eq!(parsed.content, "chunk");
         assert_eq!(parsed.reasoning.as_deref(), Some("hmm"));
@@ -1425,10 +1448,7 @@ mod streaming_tests {
         // Malformed payload
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route(
-            "/api/tags",
-            axum::routing::get(|| async { "not json" }),
-        );
+        let app = Router::new().route("/api/tags", axum::routing::get(|| async { "not json" }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(
             client_at(&base_url).fetch_available_models().await.unwrap(),
@@ -1528,9 +1548,14 @@ mod streaming_tests {
 
     #[test]
     fn authenticated_requests_carry_bearer_only_with_key() {
-        let with_key = OllamaClient::new("secret".to_string(), "http://localhost:11434".to_string());
+        let with_key =
+            OllamaClient::new("secret".to_string(), "http://localhost:11434".to_string());
         let request = with_key
-            .build_authenticated_request(reqwest::Method::GET, "http://localhost:11434/api/tags", None::<&()>)
+            .build_authenticated_request(
+                reqwest::Method::GET,
+                "http://localhost:11434/api/tags",
+                None::<&()>,
+            )
             .build()
             .unwrap();
         assert_eq!(
@@ -1540,7 +1565,11 @@ mod streaming_tests {
 
         let without_key = OllamaClient::new(String::new(), "http://localhost:11434".to_string());
         let request = without_key
-            .build_authenticated_request(reqwest::Method::GET, "http://localhost:11434/api/tags", None::<&()>)
+            .build_authenticated_request(
+                reqwest::Method::GET,
+                "http://localhost:11434/api/tags",
+                None::<&()>,
+            )
             .build()
             .unwrap();
         assert!(request.headers().get("authorization").is_none());

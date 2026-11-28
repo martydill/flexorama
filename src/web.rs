@@ -789,7 +789,10 @@ async fn serve_index(State(state): State<WebState>) -> impl IntoResponse {
     );
     (
         [
-            (header::CONTENT_SECURITY_POLICY, content_security_policy(&nonce)),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                content_security_policy(&nonce),
+            ),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
         Html(html_with_token),
@@ -4727,7 +4730,10 @@ mod host_guard_tests {
     }
 
     async fn status_for(method: &str, host: &str, origin: Option<&str>) -> StatusCode {
-        let mut builder = Request::builder().method(method).uri("/").header("host", host);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri("/")
+            .header("host", host);
         if let Some(origin) = origin {
             builder = builder.header("origin", origin);
         }
@@ -4740,7 +4746,10 @@ mod host_guard_tests {
 
     #[tokio::test]
     async fn guard_blocks_rebound_hosts_and_foreign_origins() {
-        assert_eq!(status_for("GET", "127.0.0.1:3000", None).await, StatusCode::OK);
+        assert_eq!(
+            status_for("GET", "127.0.0.1:3000", None).await,
+            StatusCode::OK
+        );
         assert_eq!(
             status_for("GET", "attacker.example:3000", None).await,
             StatusCode::MISDIRECTED_REQUEST
