@@ -1,15 +1,14 @@
 use anyhow::Result;
-use futures_util::StreamExt;
-use log::{debug, error};
-use reqwest::Client;
+use log::debug;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::ControlFlow;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use crate::config::EffortLevel;
 use crate::tools::Tool;
+use crate::transport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -171,23 +170,15 @@ pub struct Usage {
 }
 
 pub struct AnthropicClient {
-    client: Arc<OnceLock<Client>>,
     api_key: String,
     base_url: String,
 }
 
+const ERROR_PREFIX: &str = "API error";
+
 impl AnthropicClient {
     pub fn new(api_key: String, base_url: String) -> Self {
-        Self {
-            client: Arc::new(OnceLock::new()),
-            api_key,
-            base_url,
-        }
-    }
-
-    /// Get or initialize the HTTP client
-    fn get_client(&self) -> &Client {
-        self.client.get_or_init(|| Client::new())
+        Self { api_key, base_url }
     }
 
     fn endpoint_candidates(&self) -> Vec<String> {
@@ -204,6 +195,25 @@ impl AnthropicClient {
         endpoints
     }
 
+    /// Try each endpoint candidate in turn until one answers. A definitive
+    /// API error (auth, rate limit, overload, bad request) is returned at
+    /// once, since another path would not help.
+    async fn try_endpoints<F, Fut>(&self, mut attempt: F) -> Result<AnthropicResponse>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<AnthropicResponse>>,
+    {
+        let mut last_error = None;
+        for endpoint in self.endpoint_candidates() {
+            match attempt(endpoint).await {
+                Ok(response) => return Ok(response),
+                Err(e) if crate::retry::is_definitive_api_error(&e) => return Err(e),
+                Err(e) => last_error = Some(e),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No API endpoints available")))
+    }
+
     pub async fn create_message(
         &self,
         model: &str,
@@ -215,41 +225,22 @@ impl AnthropicClient {
         effort: EffortLevel,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
-        // Try the standard endpoint first, then fall back to alternatives if needed
-        let endpoints = self.endpoint_candidates();
-
-        let mut last_error = None;
-        for endpoint in endpoints.iter() {
-            match self
-                .try_endpoint(
-                    endpoint,
-                    model,
-                    &messages,
-                    tools,
-                    max_tokens,
-                    temperature,
-                    system_prompt,
-                    effort,
-                    cancellation_flag.clone(),
-                )
-                .await
-            {
-                Ok(response) => {
-                    return Ok(response);
-                }
-                Err(e) => {
-                    // The API answered with a real error (auth, rate limit,
-                    // overload, bad request): another path would not help.
-                    if crate::retry::is_definitive_api_error(&e) {
-                        return Err(e);
-                    }
-                    // Otherwise try the next endpoint
-                    last_error = Some(e);
-                }
-            }
-        }
-
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No API endpoints available")))
+        let request = build_request(
+            model,
+            messages,
+            tools,
+            max_tokens,
+            temperature,
+            system_prompt,
+            effort,
+            false,
+        );
+        self.try_endpoints(|endpoint| {
+            let request = &request;
+            let cancellation_flag = &cancellation_flag;
+            async move { self.try_endpoint(&endpoint, request, cancellation_flag).await }
+        })
+        .await
     }
 
     pub async fn create_message_stream(
@@ -264,124 +255,53 @@ impl AnthropicClient {
         on_content: Arc<dyn Fn(String) + Send + Sync + 'static>,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
-        // Try the standard endpoint first, then fall back to alternatives if needed
-        let endpoints = self.endpoint_candidates();
-
-        let mut last_error = None;
-        for endpoint in endpoints.iter() {
-            match self
-                .try_endpoint_stream(
-                    endpoint,
-                    model,
-                    &messages,
-                    tools,
-                    max_tokens,
-                    temperature,
-                    system_prompt,
-                    effort,
-                    on_content.clone(),
-                    cancellation_flag.clone(),
-                )
-                .await
-            {
-                Ok(response) => {
-                    return Ok(response);
-                }
-                Err(e) => {
-                    // The API answered with a real error (auth, rate limit,
-                    // overload, bad request): another path would not help.
-                    if crate::retry::is_definitive_api_error(&e) {
-                        return Err(e);
-                    }
-                    // Otherwise try the next endpoint
-                    last_error = Some(e);
-                }
+        let request = build_request(
+            model,
+            messages,
+            tools,
+            max_tokens,
+            temperature,
+            system_prompt,
+            effort,
+            true,
+        );
+        self.try_endpoints(|endpoint| {
+            let request = &request;
+            let on_content = on_content.clone();
+            let cancellation_flag = &cancellation_flag;
+            async move {
+                self.try_endpoint_stream(&endpoint, request, on_content, cancellation_flag)
+                    .await
             }
-        }
+        })
+        .await
+    }
 
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No API endpoints available")))
+    fn messages_request(&self, endpoint: &str, request: &AnthropicRequest) -> reqwest::RequestBuilder {
+        debug!("Sending API request to endpoint: {}", endpoint);
+        if let Ok(body) = serde_json::to_string_pretty(request) {
+            debug!("Request body: {}", body);
+        }
+        transport::client()
+            .post(endpoint)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(request)
     }
 
     async fn try_endpoint(
         &self,
         endpoint: &str,
-        model: &str,
-        messages: &[Message],
-        tools: &[Tool],
-        max_tokens: u32,
-        temperature: f32,
-        system_prompt: Option<&String>,
-        effort: EffortLevel,
-        cancellation_flag: Arc<AtomicBool>,
+        request: &AnthropicRequest,
+        cancellation_flag: &AtomicBool,
     ) -> Result<AnthropicResponse> {
-        let tool_definitions = if tools.is_empty() {
-            None
-        } else {
-            Some(
-                tools
-                    .iter()
-                    .map(|t| ToolDefinition {
-                        name: t.name.clone(),
-                        description: t.description.clone(),
-                        input_schema: t.input_schema.clone(),
-                    })
-                    .collect(),
-            )
-        };
-
-        let request = AnthropicRequest {
-            model: model.to_string(),
-            max_tokens,
-            temperature,
-            messages: messages.to_vec(),
-            tools: tool_definitions,
-            stream: Some(false),
-            system: system_prompt.cloned(),
-            reasoning_budget: effort.anthropic_reasoning_budget(),
-        };
-
-        // Log outgoing request (debug level only)
-        debug!("Sending API request to endpoint: {}", endpoint);
-        debug!("Request body: {}", serde_json::to_string_pretty(&request)?);
-        debug!("Sending message to model: {}", model);
-        if let Some(system_prompt) = system_prompt {
-            debug!("Using system prompt: {}", system_prompt);
-        }
-
-        // Check for cancellation before making the request
-        if cancellation_flag.load(Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("CANCELLED"));
-        }
-
-        let response = self
-            .get_client()
-            .post(endpoint)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let headers = response.headers().clone();
-            let error_text = response.text().await?;
-            error!("API Request Failed:");
-            error!("  Endpoint: {}", endpoint);
-            error!("  Status: {}", status);
-            error!("  Model: {}", model);
-            error!("  Error Response: {}", error_text);
-            error!("  Request headers: x-api-key=[REDACTED], anthropic-version=2023-06-01");
-            return Err(crate::retry::api_error("API error", status, &headers, error_text));
-        }
-
-        // Get the response text
-        let response_text = response.text().await?;
-
-        // Log incoming response (debug level only)
-        debug!("Received API response with status: {}", status);
-        debug!("Response body: {}", response_text);
+        let response_text = transport::send_for_text(
+            self.messages_request(endpoint, request),
+            ERROR_PREFIX,
+            cancellation_flag,
+        )
+        .await?;
 
         // Try to parse the response
         match serde_json::from_str::<AnthropicResponse>(&response_text) {
@@ -424,332 +344,40 @@ impl AnthropicClient {
     async fn try_endpoint_stream(
         &self,
         endpoint: &str,
-        model: &str,
-        messages: &[Message],
-        tools: &[Tool],
-        max_tokens: u32,
-        temperature: f32,
-        system_prompt: Option<&String>,
-        effort: EffortLevel,
+        request: &AnthropicRequest,
         on_content: Arc<dyn Fn(String) + Send + Sync + 'static>,
-        cancellation_flag: Arc<AtomicBool>,
+        cancellation_flag: &AtomicBool,
     ) -> Result<AnthropicResponse> {
-        let tool_definitions = if tools.is_empty() {
-            None
-        } else {
-            Some(
-                tools
-                    .iter()
-                    .map(|t| ToolDefinition {
-                        name: t.name.clone(),
-                        description: t.description.clone(),
-                        input_schema: t.input_schema.clone(),
-                    })
-                    .collect(),
-            )
-        };
+        let response = transport::send(
+            self.messages_request(endpoint, request),
+            ERROR_PREFIX,
+            cancellation_flag,
+        )
+        .await?;
 
-        let request = AnthropicRequest {
-            model: model.to_string(),
-            max_tokens,
-            temperature,
-            messages: messages.to_vec(),
-            tools: tool_definitions,
-            stream: Some(true),
-            system: system_prompt.cloned(),
-            reasoning_budget: effort.anthropic_reasoning_budget(),
-        };
-
-        // Log outgoing streaming request (debug level only)
-        debug!("Sending streaming API request to endpoint: {}", endpoint);
-        debug!("Request body: {}", serde_json::to_string_pretty(&request)?);
-        if let Some(system_prompt) = system_prompt {
-            debug!("Using system prompt: {}", system_prompt);
-        }
-
-        // Check for cancellation before making the request
-        if cancellation_flag.load(Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("CANCELLED"));
-        }
-
-        let response = self
-            .get_client()
-            .post(endpoint)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let headers = response.headers().clone();
-            let error_text = response.text().await?;
-            error!("API Request Failed:");
-            error!("  Endpoint: {}", endpoint);
-            error!("  Status: {}", status);
-            error!("  Model: {}", model);
-            error!("  Error Response: {}", error_text);
-            error!("  Request headers: x-api-key=[REDACTED], anthropic-version=2023-06-01");
-            return Err(crate::retry::api_error("API error", status, &headers, error_text));
-        }
-
-        // Process the streaming response
-        let mut buffer = String::new();
-        let mut content_blocks = Vec::new();
-        let mut current_content = String::new();
-        let mut usage_info = None;
-        let mut current_tool_block: Option<ContentBlock> = None;
-        let mut streamed_any_text = false; // Track if we've sent any text via callback
-
-        let mut stream = response.bytes_stream();
-
-        while let Some(chunk_result) = stream.next().await {
-            // Check for cancellation before processing each chunk
-            if cancellation_flag.load(Ordering::SeqCst) {
-                return Err(anyhow::anyhow!("CANCELLED"));
+        let mut state = StreamState::default();
+        let unparsed = transport::for_each_sse_event(response, cancellation_flag, |event| {
+            if event.is_done() {
+                return ControlFlow::Break(());
             }
-
-            match chunk_result {
-                Ok(chunk) => {
-                    if let Ok(chunk_str) = std::str::from_utf8(&chunk) {
-                        debug!("Received chunk: {}", chunk_str);
-                        // Normalize CRLF to LF to handle different API line endings
-                        let normalized = chunk_str.replace("\r\n", "\n");
-                        buffer.push_str(&normalized);
-
-                        // Process complete SSE events
-                        while let Some(event_start) = buffer.find("data: ") {
-                            if let Some(event_end) = buffer[event_start..].find("\n\n") {
-                                let event_end = event_start + event_end + 2;
-                                let event_data = &buffer[event_start + 6..event_end - 2]; // Skip "data: " and trailing "\n\n"
-
-                                debug!("Parsed SSE event: {}", event_data);
-
-                                if event_data.trim() == "[DONE]" {
-                                    break;
-                                }
-
-                                match serde_json::from_str::<StreamEvent>(event_data) {
-                                    Ok(event) => {
-                                    debug!(
-                                        "Received stream event: type={}, delta={:?}",
-                                        event.event_type, event.delta
-                                    );
-                                    match event.event_type.as_str() {
-                                        "content_block_start" => {
-                                            debug!("Starting new content block");
-                                            if let Some(content_block) = event.content_block {
-                                                debug!(
-                                                    "Content block from event: {:?}",
-                                                    content_block
-                                                );
-                                                match content_block.block_type.as_str() {
-                                                    "text" => {
-                                                        current_content.clear();
-                                                        // Some APIs include initial text in content_block_start
-                                                        if let Some(text) = &content_block.text {
-                                                            if !text.is_empty() {
-                                                                current_content.push_str(text);
-                                                                on_content(text.clone());
-                                                                streamed_any_text = true;
-                                                            }
-                                                        }
-                                                    }
-                                                    "tool_use" => {
-                                                        debug!(
-                                                            "Setting tool_use block: {:?}",
-                                                            content_block
-                                                        );
-                                                        current_tool_block = Some(content_block);
-                                                    }
-                                                    _ => {
-                                                        debug!(
-                                                            "Unknown block type: {}",
-                                                            content_block.block_type
-                                                        );
-                                                    }
-                                                }
-                                            } else if let Some(delta) = event.delta {
-                                                // Handle tool_use blocks from delta
-                                                debug!("Delta in content_block_start: {:?}", delta);
-                                                if let Some(block_type) = delta.delta_type {
-                                                    match block_type.as_str() {
-                                                        "tool_use" => {
-                                                            debug!("Creating tool_use block from delta: id={:?}, name={:?}", delta.id, delta.name);
-                                                            current_tool_block =
-                                                                Some(ContentBlock {
-                                                                    block_type: "tool_use"
-                                                                        .to_string(),
-                                                                    text: None,
-                                                                    id: delta.id,
-                                                                    name: delta.name,
-                                                                    input: None,
-                                                                    tool_use_id: None,
-                                                                    content: None,
-                                                                    is_error: None,
-                                                                    thought_signature: None,
-                                                                    source: None,
-                                                                });
-                                                        }
-                                                        _ => {
-                                                            debug!(
-                                                                "Unknown delta block type: {}",
-                                                                block_type
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        "content_block_delta" => {
-                                            if let Some(delta) = event.delta {
-                                                if let Some(text) = delta.text {
-                                                    if current_tool_block.is_some() {
-                                                        // We're in a tool_use block, but got text - this shouldn't happen
-                                                        debug!("Unexpected text in tool_use block");
-                                                    } else {
-                                                        // Regular text content
-                                                        debug!("Streaming text delta: {:?}", text);
-                                                        current_content.push_str(&text);
-                                                        on_content.as_ref()(text.clone());
-                                                        streamed_any_text = true;
-                                                    }
-                                                } else if let Some(partial_json) =
-                                                    delta.partial_json
-                                                {
-                                                    // Handle tool input JSON
-                                                    debug!(
-                                                        "Received partial_json: {}",
-                                                        partial_json
-                                                    );
-                                                    if let Some(ref mut tool_block) =
-                                                        current_tool_block
-                                                    {
-                                                        if let Some(Value::String(mut existing)) =
-                                                            tool_block.input.take()
-                                                        {
-                                                            // Append to existing JSON string
-                                                            existing.push_str(&partial_json);
-                                                            debug!(
-                                                                "Appending to existing JSON: {}",
-                                                                existing
-                                                            );
-                                                            tool_block.input =
-                                                                Some(Value::String(existing));
-                                                        } else {
-                                                            // Start new JSON string (replace any existing non-string or create new)
-                                                            debug!(
-                                                                "Starting new JSON string: {}",
-                                                                partial_json
-                                                            );
-                                                            tool_block.input =
-                                                                Some(Value::String(partial_json));
-                                                        }
-                                                    }
-                                                } else {
-                                                    debug!("content_block_delta has no text or partial_json, delta: {:?}", delta);
-                                                }
-                                            }
-                                        }
-                                        "content_block_stop" => {
-                                            if let Some(mut tool_block) = current_tool_block.take()
-                                            {
-                                                debug!("Finalizing tool block: {:?}", tool_block);
-                                                // Finalize tool_use block
-                                                // Parse the accumulated JSON string into a proper JSON value
-                                                if let Some(Value::String(ref json_str)) =
-                                                    tool_block.input
-                                                {
-                                                    debug!("Parsing JSON string: {}", json_str);
-                                                    match serde_json::from_str::<Value>(&json_str) {
-                                                        Ok(parsed_json) => {
-                                                            debug!(
-                                                                "Successfully parsed JSON: {:?}",
-                                                                parsed_json
-                                                            );
-                                                            tool_block.input = Some(parsed_json);
-                                                        }
-                                                        Err(e) => {
-                                                            debug!("Failed to parse tool JSON: {}, keeping as string", e);
-                                                            // Keep as string if parsing fails
-                                                        }
-                                                    }
-                                                }
-                                                debug!("Finalized tool block: {:?}", tool_block);
-                                                content_blocks.push(tool_block);
-                                            } else if !current_content.is_empty() {
-                                                debug!("content_block_stop: pushing text block ({} chars), streamed_any_text={}",
-                                                    current_content.len(), streamed_any_text);
-                                                content_blocks.push(ContentBlock::text(
-                                                    current_content.clone(),
-                                                ));
-                                                current_content.clear();
-                                            }
-                                        }
-                                        "message_stop" => {
-                                            debug!("Stream ended");
-                                        }
-                                        "message_delta" => {
-                                            // Some APIs send text via message_delta events
-                                            if let Some(delta) = event.delta {
-                                                if let Some(text) = delta.text {
-                                                    if !text.is_empty() {
-                                                        current_content.push_str(&text);
-                                                        on_content(text.clone());
-                                                        streamed_any_text = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            debug!("Unknown event type: {}", event.event_type);
-                                            // Try to extract text from delta for unknown event types
-                                            if let Some(delta) = event.delta {
-                                                if let Some(text) = delta.text {
-                                                    if !text.is_empty() && current_tool_block.is_none() {
-                                                        debug!("Extracting text from unknown event type: {}", text);
-                                                        current_content.push_str(&text);
-                                                        on_content(text.clone());
-                                                        streamed_any_text = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if let Some(usage) = event.usage {
-                                        usage_info = Some(usage);
-                                    }
-                                    }
-                                    Err(e) => {
-                                        debug!("Failed to parse SSE event JSON: {} - data: {}", e, event_data);
-                                    }
-                                }
-
-                                buffer = buffer[event_end..].to_string();
-                            } else {
-                                break; // Incomplete event, wait for more data
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(anyhow::anyhow!("Stream error: {}", e));
-                }
+            match serde_json::from_str::<StreamEvent>(&event.data) {
+                Ok(event) => state.handle(event, on_content.as_ref()),
+                Err(e) => debug!("Failed to parse SSE event JSON: {} - data: {}", e, event.data),
             }
-        }
+            ControlFlow::Continue(())
+        })
+        .await?;
 
-        // If no content was streamed but there's data in the buffer,
-        // the API might have returned a non-streaming JSON response.
-        // Try to parse it and emit the content through the callback.
-        if content_blocks.is_empty() && !buffer.trim().is_empty() {
-            debug!("No SSE events parsed from streaming response, attempting JSON fallback (buffer size: {} bytes)", buffer.len());
-            debug!("Buffer content: {}", buffer);
-            if let Ok(response) = serde_json::from_str::<AnthropicResponse>(&buffer) {
+        // If no content was streamed but the body held other data, the API
+        // might have returned a non-streaming JSON response. Try to parse it
+        // and emit the content through the callback.
+        if state.content_blocks.is_empty() && !unparsed.trim().is_empty() {
+            debug!(
+                "No SSE events parsed from streaming response, attempting JSON fallback ({} bytes)",
+                unparsed.len()
+            );
+            if let Ok(response) = serde_json::from_str::<AnthropicResponse>(&unparsed) {
                 debug!("Successfully parsed non-SSE JSON response");
-                // Emit any text content through the streaming callback
                 for block in &response.content {
                     if block.block_type == "text" {
                         if let Some(text) = &block.text {
@@ -761,14 +389,17 @@ impl AnthropicClient {
             }
         }
 
-        // Check if there's text content in the blocks that wasn't streamed via callback.
-        // This can happen if the API uses a slightly different event format.
-        if !streamed_any_text {
-            for block in &content_blocks {
+        // Emit text that wasn't streamed via the callback. This can happen
+        // if the API uses a slightly different event format.
+        if !state.streamed_any_text {
+            for block in &state.content_blocks {
                 if block.block_type == "text" {
                     if let Some(text) = &block.text {
                         if !text.is_empty() {
-                            debug!("Streaming fallback: emitting unstreamed text content ({} chars)", text.len());
+                            debug!(
+                                "Streaming fallback: emitting unstreamed text content ({} chars)",
+                                text.len()
+                            );
                             on_content(text.clone());
                         }
                     }
@@ -776,11 +407,166 @@ impl AnthropicClient {
             }
         }
 
-        // Return a response with the accumulated content
         Ok(AnthropicResponse {
-            content: content_blocks,
-            usage: usage_info,
+            content: state.content_blocks,
+            usage: state.usage,
         })
+    }
+}
+
+fn build_request(
+    model: &str,
+    messages: Vec<Message>,
+    tools: &[Tool],
+    max_tokens: u32,
+    temperature: f32,
+    system_prompt: Option<&String>,
+    effort: EffortLevel,
+    stream: bool,
+) -> AnthropicRequest {
+    let tool_definitions = (!tools.is_empty()).then(|| {
+        tools
+            .iter()
+            .map(|t| ToolDefinition {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+            })
+            .collect()
+    });
+
+    AnthropicRequest {
+        model: model.to_string(),
+        max_tokens,
+        temperature,
+        messages,
+        tools: tool_definitions,
+        stream: Some(stream),
+        system: system_prompt.cloned(),
+        reasoning_budget: effort.anthropic_reasoning_budget(),
+    }
+}
+
+/// Accumulates content blocks from Anthropic stream events.
+#[derive(Default)]
+struct StreamState {
+    content_blocks: Vec<ContentBlock>,
+    current_content: String,
+    current_tool_block: Option<ContentBlock>,
+    usage: Option<Usage>,
+    /// Whether any text has been sent through the callback.
+    streamed_any_text: bool,
+}
+
+impl StreamState {
+    fn emit_text(&mut self, text: String, on_content: &(dyn Fn(String) + Send + Sync)) {
+        self.current_content.push_str(&text);
+        on_content(text);
+        self.streamed_any_text = true;
+    }
+
+    fn handle(&mut self, event: StreamEvent, on_content: &(dyn Fn(String) + Send + Sync)) {
+        debug!(
+            "Received stream event: type={}, delta={:?}",
+            event.event_type, event.delta
+        );
+        match event.event_type.as_str() {
+            "content_block_start" => {
+                if let Some(content_block) = event.content_block {
+                    match content_block.block_type.as_str() {
+                        "text" => {
+                            self.current_content.clear();
+                            // Some APIs include initial text in content_block_start
+                            if let Some(text) = content_block.text.filter(|t| !t.is_empty()) {
+                                self.emit_text(text, on_content);
+                            }
+                        }
+                        "tool_use" => self.current_tool_block = Some(content_block),
+                        other => debug!("Unknown block type: {}", other),
+                    }
+                } else if let Some(delta) = event.delta {
+                    // Handle tool_use blocks announced in a delta
+                    match delta.delta_type.as_deref() {
+                        Some("tool_use") => {
+                            self.current_tool_block = Some(ContentBlock {
+                                block_type: "tool_use".to_string(),
+                                text: None,
+                                id: delta.id,
+                                name: delta.name,
+                                input: None,
+                                tool_use_id: None,
+                                content: None,
+                                is_error: None,
+                                thought_signature: None,
+                                source: None,
+                            });
+                        }
+                        Some(other) => debug!("Unknown delta block type: {}", other),
+                        None => {}
+                    }
+                }
+            }
+            "content_block_delta" => {
+                if let Some(delta) = event.delta {
+                    if let Some(text) = delta.text {
+                        if self.current_tool_block.is_some() {
+                            debug!("Unexpected text in tool_use block");
+                        } else {
+                            self.emit_text(text, on_content);
+                        }
+                    } else if let Some(partial_json) = delta.partial_json {
+                        // Accumulate tool input JSON as a string until the block ends
+                        if let Some(tool_block) = self.current_tool_block.as_mut() {
+                            match tool_block.input.take() {
+                                Some(Value::String(mut existing)) => {
+                                    existing.push_str(&partial_json);
+                                    tool_block.input = Some(Value::String(existing));
+                                }
+                                _ => tool_block.input = Some(Value::String(partial_json)),
+                            }
+                        }
+                    } else {
+                        debug!("content_block_delta has no text or partial_json: {:?}", delta);
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let Some(mut tool_block) = self.current_tool_block.take() {
+                    // Parse the accumulated JSON string; keep it as a string if invalid
+                    if let Some(Value::String(json_str)) = &tool_block.input {
+                        match serde_json::from_str::<Value>(json_str) {
+                            Ok(parsed) => tool_block.input = Some(parsed),
+                            Err(e) => debug!("Failed to parse tool JSON: {}, keeping as string", e),
+                        }
+                    }
+                    debug!("Finalized tool block: {:?}", tool_block);
+                    self.content_blocks.push(tool_block);
+                } else if !self.current_content.is_empty() {
+                    self.content_blocks
+                        .push(ContentBlock::text(std::mem::take(&mut self.current_content)));
+                }
+            }
+            "message_stop" => debug!("Stream ended"),
+            "message_delta" => {
+                // Some APIs send text via message_delta events
+                if let Some(text) = event.delta.and_then(|d| d.text).filter(|t| !t.is_empty()) {
+                    self.emit_text(text, on_content);
+                }
+            }
+            other => {
+                debug!("Unknown event type: {}", other);
+                // Try to extract text from delta for unknown event types
+                if let Some(text) = event.delta.and_then(|d| d.text).filter(|t| !t.is_empty()) {
+                    if self.current_tool_block.is_none() {
+                        self.emit_text(text, on_content);
+                    }
+                }
+            }
+        }
+
+        if let Some(usage) = event.usage {
+            self.usage = Some(usage);
+        }
     }
 }
 

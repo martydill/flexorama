@@ -1,16 +1,15 @@
 use crate::anthropic::{AnthropicResponse, ContentBlock, Message, Usage};
 use crate::config::EffortLevel;
 use crate::tools::Tool;
+use crate::transport;
 use anyhow::Result;
-use futures_util::StreamExt;
-use log::{debug, error, warn};
-use reqwest::Client;
+use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::ControlFlow;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -153,23 +152,18 @@ struct ParsedOllamaStreamChunk {
 }
 
 pub struct OllamaClient {
-    client: Arc<OnceLock<Client>>,
     api_key: String,
     base_url: String,
 }
 
+const ERROR_PREFIX: &str = "Ollama API error";
+
 impl OllamaClient {
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
-            client: Arc::new(OnceLock::new()),
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
         }
-    }
-
-    /// Get or initialize the HTTP client
-    fn get_client(&self) -> &Client {
-        self.client.get_or_init(|| Client::new())
     }
 
     /// Helper to build authenticated request with optional JSON body
@@ -179,8 +173,7 @@ impl OllamaClient {
         endpoint: &str,
         json_body: Option<&impl Serialize>,
     ) -> reqwest::RequestBuilder {
-        let mut request_builder = self
-            .get_client()
+        let mut request_builder = transport::client()
             .request(method, endpoint)
             .header("content-type", "application/json");
 
@@ -203,35 +196,15 @@ impl OllamaClient {
 
         debug!("Fetching available Ollama models from {}", endpoint);
 
-        let response = match self
-            .build_authenticated_request(reqwest::Method::GET, &endpoint, None::<&()>)
-            .send()
-            .await
+        let request =
+            self.build_authenticated_request(reqwest::Method::GET, &endpoint, None::<&()>);
+        match transport::send_for_json::<OllamaTagsResponse>(
+            request,
+            ERROR_PREFIX,
+            &AtomicBool::new(false),
+        )
+        .await
         {
-            Ok(resp) => resp,
-            Err(e) => {
-                warn!(
-                    "Failed to fetch Ollama models: {}. Using default models.",
-                    e
-                );
-                return Ok(Self::fallback_models());
-            }
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            warn!(
-                "Ollama /api/tags returned error {}: {}. Using default models.",
-                status, error_text
-            );
-            return Ok(Self::fallback_models());
-        }
-
-        let response_text = response.text().await?;
-        debug!("Ollama tags response: {}", response_text);
-
-        match serde_json::from_str::<OllamaTagsResponse>(&response_text) {
             Ok(tags) => {
                 let model_names: Vec<String> = tags.models.into_iter().map(|m| m.name).collect();
 
@@ -245,7 +218,7 @@ impl OllamaClient {
             }
             Err(e) => {
                 warn!(
-                    "Failed to parse Ollama tags response: {}. Using default models.",
+                    "Failed to fetch Ollama models: {}. Using default models.",
                     e
                 );
                 Ok(Self::fallback_models())
@@ -262,6 +235,19 @@ impl OllamaClient {
             .collect()
     }
 
+    fn chat_request(&self, request: &OllamaRequest) -> reqwest::RequestBuilder {
+        let endpoint = format!("{}/api/chat", self.base_url);
+        debug!("=== Ollama Request ===");
+        debug!("Endpoint: {}", endpoint);
+        debug!("Model: {}", request.model);
+        debug!(
+            "Request body:\n{}",
+            serde_json::to_string_pretty(request)
+                .unwrap_or_else(|_| "Failed to serialize".to_string())
+        );
+        self.build_authenticated_request(reqwest::Method::POST, &endpoint, Some(request))
+    }
+
     pub async fn create_message(
         &self,
         model: &str,
@@ -273,9 +259,7 @@ impl OllamaClient {
         effort: EffortLevel,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
-        if cancellation_flag.load(Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("CANCELLED"));
-        }
+        transport::check_cancelled(&cancellation_flag)?;
 
         let request = self.build_request(
             model,
@@ -287,47 +271,9 @@ impl OllamaClient {
             effort,
             false,
         );
-        let endpoint = format!("{}/api/chat", self.base_url);
-
-        // Log the full request
-        let request_json = serde_json::to_string_pretty(&request)
-            .unwrap_or_else(|_| "Failed to serialize".to_string());
-        debug!("=== Ollama Request ===");
-        debug!("Endpoint: {}", endpoint);
-        debug!("Model: {}", model);
-        debug!("Tools count: {}", tools.len());
-        debug!("Request body:\n{}", request_json);
-
-        let response = self
-            .build_authenticated_request(reqwest::Method::POST, &endpoint, Some(&request))
-            .send()
-            .await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        if !status.is_success() {
-            error!("=== Ollama Request Failed ===");
-            error!("Status: {}", status);
-            error!("Response: {}", response_text);
-            return Err(crate::retry::api_error(
-                "Ollama API error",
-                status,
-                &headers,
-                response_text,
-            ));
-        }
-
-        debug!("=== Ollama Response ===");
-        debug!("Status: {}", status);
-        debug!("Response body:\n{}", response_text);
-
-        let parsed: OllamaResponse = serde_json::from_str(&response_text).map_err(|e| {
-            error!("Failed to parse Ollama response: {}", e);
-            error!("Response text: {}", response_text);
-            e
-        })?;
+        let parsed: OllamaResponse =
+            transport::send_for_json(self.chat_request(&request), ERROR_PREFIX, &cancellation_flag)
+                .await?;
 
         debug!("Parsed response: {:?}", parsed);
         let anthropic_response = self.map_response(parsed);
@@ -348,9 +294,7 @@ impl OllamaClient {
         on_content: Arc<dyn Fn(String) + Send + Sync + 'static>,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
-        if cancellation_flag.load(Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("CANCELLED"));
-        }
+        transport::check_cancelled(&cancellation_flag)?;
 
         let request = self.build_request(
             model,
@@ -362,55 +306,18 @@ impl OllamaClient {
             effort,
             true,
         );
-        let endpoint = format!("{}/api/chat", self.base_url);
+        let response =
+            transport::send(self.chat_request(&request), ERROR_PREFIX, &cancellation_flag).await?;
 
-        // Log the full request
-        let request_json = serde_json::to_string_pretty(&request)
-            .unwrap_or_else(|_| "Failed to serialize".to_string());
-        debug!("=== Ollama Streaming Request ===");
-        debug!("Endpoint: {}", endpoint);
-        debug!("Model: {}", model);
-        debug!("Tools count: {}", tools.len());
-        debug!("Request body:\n{}", request_json);
-
-        let response = self
-            .build_authenticated_request(reqwest::Method::POST, &endpoint, Some(&request))
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let headers = response.headers().clone();
-            let error_text = response.text().await?;
-            error!("=== Ollama Streaming Request Failed ===");
-            error!("Status: {}", status);
-            error!("Response: {}", error_text);
-            return Err(crate::retry::api_error(
-                "Ollama API error",
-                status,
-                &headers,
-                error_text,
-            ));
-        }
-
-        debug!("=== Ollama Streaming Response ===");
-        debug!("Status: {}", status);
-
-        let mut buffer = String::new();
         let mut content = String::new();
         let mut tool_calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
         let mut prompt_tokens = 0;
         let mut completion_tokens = 0;
-        let mut stream = response.bytes_stream();
         let mut chunk_count = 0;
         let mut empty_chunk_count = 0;
         const MAX_EMPTY_CHUNKS: usize = 50; // Prevent infinite loops
 
-        while let Some(chunk_result) = stream.next().await {
-            if cancellation_flag.load(Ordering::SeqCst) {
-                return Err(anyhow::anyhow!("CANCELLED"));
-            }
-
+        transport::for_each_line(response, &cancellation_flag, |line| {
             // Safety check: if we get too many empty chunks, something is wrong
             if empty_chunk_count > MAX_EMPTY_CHUNKS {
                 warn!(
@@ -420,106 +327,86 @@ impl OllamaClient {
                 warn!(
                     "This likely means the model is sending unsupported stream frames or encountered an error."
                 );
-                break;
+                return ControlFlow::Break(());
             }
 
-            match chunk_result {
-                Ok(chunk) => {
-                    if let Ok(chunk_str) = std::str::from_utf8(&chunk) {
-                        buffer.push_str(chunk_str);
+            let Ok(response) = parse_stream_chunk(line) else {
+                debug!("Failed to parse streaming line: {}", line);
+                empty_chunk_count = 0;
+                return ControlFlow::Continue(());
+            };
+            chunk_count += 1;
 
-                        // Process complete JSON lines
-                        while let Some(newline_pos) = buffer.find('\n') {
-                            let line = buffer[..newline_pos].trim().to_string();
-                            buffer = buffer[newline_pos + 1..].to_string();
+            // Track empty chunks to detect infinite loops
+            let has_reasoning = response
+                .reasoning
+                .as_ref()
+                .is_some_and(|reasoning| !reasoning.is_empty());
+            let is_empty_chunk = response.content.is_empty()
+                && response.tool_calls.is_none()
+                && !has_reasoning
+                && !response.done;
 
-                            if line.is_empty() {
-                                continue;
-                            }
+            if is_empty_chunk {
+                empty_chunk_count += 1;
+            } else {
+                empty_chunk_count = 0; // Reset counter on non-empty chunk
+            }
 
-                            if let Ok(response) = parse_stream_chunk(&line) {
-                                chunk_count += 1;
+            // Only log every 10th chunk or important ones to reduce spam
+            if chunk_count % 10 == 0
+                || response.done
+                || response.tool_calls.is_some()
+                || has_reasoning
+            {
+                debug!(
+                    "Streaming chunk #{}: done={}, content_len={}, has_reasoning={}, has_tools={}, empty_streak={}",
+                    chunk_count,
+                    response.done,
+                    response.content.len(),
+                    has_reasoning,
+                    response.tool_calls.is_some(),
+                    empty_chunk_count
+                );
+            }
 
-                                // Track empty chunks to detect infinite loops
-                                let has_reasoning = response
-                                    .reasoning
-                                    .as_ref()
-                                    .is_some_and(|reasoning| !reasoning.is_empty());
-                                let is_empty_chunk = response.content.is_empty()
-                                    && response.tool_calls.is_none()
-                                    && !has_reasoning
-                                    && !response.done;
+            let text = &response.content;
+            if !text.is_empty() {
+                content.push_str(text);
+                on_content(text.clone());
+            }
 
-                                if is_empty_chunk {
-                                    empty_chunk_count += 1;
-                                } else {
-                                    empty_chunk_count = 0; // Reset counter on non-empty chunk
-                                }
-
-                                // Only log every 10th chunk or important ones to reduce spam
-                                if chunk_count % 10 == 0
-                                    || response.done
-                                    || response.tool_calls.is_some()
-                                    || has_reasoning
-                                {
-                                    debug!(
-                                        "Streaming chunk #{}: done={}, content_len={}, has_reasoning={}, has_tools={}, empty_streak={}",
-                                        chunk_count,
-                                        response.done,
-                                        response.content.len(),
-                                        has_reasoning,
-                                        response.tool_calls.is_some(),
-                                        empty_chunk_count
-                                    );
-                                }
-
-                                let text = &response.content;
-                                if !text.is_empty() {
-                                    content.push_str(text);
-                                    on_content(text.clone());
-                                }
-
-                                if let Some(calls) = response.tool_calls {
-                                    debug!("Received tool calls in stream: {} calls", calls.len());
-                                    for (idx, call) in calls.into_iter().enumerate() {
-                                        debug!("Tool call {}: {:?}", idx, call);
-                                        let entry = tool_calls.entry(idx).or_default();
-                                        if let Some(id) = call.id {
-                                            entry.id = Some(id);
-                                        }
-                                        entry.name = Some(call.function.name);
-                                        entry.arguments =
-                                            serde_json::to_string(&call.function.arguments)
-                                                .unwrap_or_else(|_| "{}".to_string());
-                                    }
-                                }
-
-                                if let Some(prompt_count) = response.prompt_eval_count {
-                                    prompt_tokens = prompt_count;
-                                }
-                                if let Some(eval_count) = response.eval_count {
-                                    completion_tokens = eval_count;
-                                }
-
-                                if response.done {
-                                    debug!(
-                                        "Stream complete after {} chunks. Done=true received.",
-                                        chunk_count
-                                    );
-                                    break;
-                                }
-                            } else {
-                                debug!("Failed to parse streaming line: {}", line);
-                                empty_chunk_count = 0;
-                            }
-                        }
+            if let Some(calls) = response.tool_calls {
+                debug!("Received tool calls in stream: {} calls", calls.len());
+                for (idx, call) in calls.into_iter().enumerate() {
+                    debug!("Tool call {}: {:?}", idx, call);
+                    let entry = tool_calls.entry(idx).or_default();
+                    if let Some(id) = call.id {
+                        entry.id = Some(id);
                     }
-                }
-                Err(e) => {
-                    return Err(anyhow::anyhow!("Stream error: {}", e));
+                    entry.name = Some(call.function.name);
+                    entry.arguments = serde_json::to_string(&call.function.arguments)
+                        .unwrap_or_else(|_| "{}".to_string());
                 }
             }
-        }
+
+            if let Some(prompt_count) = response.prompt_eval_count {
+                prompt_tokens = prompt_count;
+            }
+            if let Some(eval_count) = response.eval_count {
+                completion_tokens = eval_count;
+            }
+
+            if response.done {
+                debug!(
+                    "Stream complete after {} chunks. Done=true received.",
+                    chunk_count
+                );
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })
+        .await?;
 
         debug!("=== Stream Processing Complete ===");
         debug!("Total content length: {}", content.len());

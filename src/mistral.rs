@@ -1,16 +1,15 @@
 use crate::anthropic::{AnthropicResponse, ContentBlock, Message, Usage};
 use crate::config::EffortLevel;
 use crate::tools::Tool;
+use crate::transport;
 use anyhow::Result;
-use futures_util::StreamExt;
-use log::{debug, error};
-use reqwest::Client;
+use log::debug;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::ControlFlow;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -146,23 +145,28 @@ struct ToolCallBuilder {
 }
 
 pub struct MistralClient {
-    client: Arc<OnceLock<Client>>,
     api_key: String,
     base_url: String,
 }
 
+const ERROR_PREFIX: &str = "Mistral API error";
+
 impl MistralClient {
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
-            client: Arc::new(OnceLock::new()),
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }
 
-    /// Get or initialize the HTTP client
-    fn get_client(&self) -> &Client {
-        self.client.get_or_init(|| Client::new())
+    fn chat_request(&self, request: &MistralRequest) -> reqwest::RequestBuilder {
+        let endpoint = format!("{}/chat/completions", self.base_url);
+        debug!("Sending Mistral request to {}", endpoint);
+        transport::client()
+            .post(&endpoint)
+            .header("authorization", format!("Bearer {}", self.api_key))
+            .header("content-type", "application/json")
+            .json(request)
     }
 
     pub async fn create_message(
@@ -176,9 +180,7 @@ impl MistralClient {
         _effort: EffortLevel,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
-        if cancellation_flag.load(Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("CANCELLED"));
-        }
+        transport::check_cancelled(&cancellation_flag)?;
 
         let request = self.build_request(
             model,
@@ -189,38 +191,9 @@ impl MistralClient {
             system_prompt,
             false,
         );
-        let endpoint = format!("{}/chat/completions", self.base_url);
-
-        debug!("Sending Mistral request to {}", endpoint);
-        let response = self
-            .get_client()
-            .post(&endpoint)
-            .header("authorization", format!("Bearer {}", self.api_key))
-            .header("content-type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        if !status.is_success() {
-            error!("Mistral request failed: {}", status);
-            error!("Response: {}", response_text);
-            return Err(crate::retry::api_error(
-                "Mistral API error",
-                status,
-                &headers,
-                response_text,
-            ));
-        }
-
-        debug!("Mistral raw response: {}", response_text);
-        let parsed: MistralResponse = serde_json::from_str(&response_text).map_err(|e| {
-            error!("Failed to parse Mistral response: {}", e);
-            e
-        })?;
+        let parsed: MistralResponse =
+            transport::send_for_json(self.chat_request(&request), ERROR_PREFIX, &cancellation_flag)
+                .await?;
 
         Ok(self.map_response(parsed))
     }
@@ -237,9 +210,7 @@ impl MistralClient {
         on_content: Arc<dyn Fn(String) + Send + Sync + 'static>,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
-        if cancellation_flag.load(Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("CANCELLED"));
-        }
+        transport::check_cancelled(&cancellation_flag)?;
 
         let request = self.build_request(
             model,
@@ -250,113 +221,58 @@ impl MistralClient {
             system_prompt,
             true,
         );
-        let endpoint = format!("{}/chat/completions", self.base_url);
+        let response =
+            transport::send(self.chat_request(&request), ERROR_PREFIX, &cancellation_flag).await?;
 
-        debug!("Sending Mistral streaming request to {}", endpoint);
-        let response = self
-            .get_client()
-            .post(&endpoint)
-            .header("authorization", format!("Bearer {}", self.api_key))
-            .header("content-type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let headers = response.headers().clone();
-            let error_text = response.text().await?;
-            error!("Mistral streaming request failed: {}", status);
-            error!("Response: {}", error_text);
-            return Err(crate::retry::api_error(
-                "Mistral API error",
-                status,
-                &headers,
-                error_text,
-            ));
-        }
-
-        let mut buffer = String::new();
         let mut content = String::new();
         let mut tool_calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
         let mut usage_info = None;
-        let mut stream = response.bytes_stream();
 
-        while let Some(chunk_result) = stream.next().await {
-            if cancellation_flag.load(Ordering::SeqCst) {
-                return Err(anyhow::anyhow!("CANCELLED"));
+        transport::for_each_sse_event(response, &cancellation_flag, |event| {
+            if event.is_done() {
+                return ControlFlow::Continue(());
             }
+            let Ok(event) = serde_json::from_str::<MistralStreamResponse>(&event.data) else {
+                return ControlFlow::Continue(());
+            };
+            if let Some(choice) = event.choices.first() {
+                if let Some(text) = &choice.delta.content {
+                    content.push_str(text);
+                    on_content(text.clone());
+                }
 
-            match chunk_result {
-                Ok(chunk) => {
-                    if let Ok(chunk_str) = std::str::from_utf8(&chunk) {
-                        // Normalize CRLF to LF to handle different API line endings
-                        let normalized = chunk_str.replace("\r\n", "\n");
-                        buffer.push_str(&normalized);
-
-                        while let Some(event_start) = buffer.find("data: ") {
-                            if let Some(event_end) = buffer[event_start..].find("\n\n") {
-                                let event_end = event_start + event_end + 2;
-                                let event_data = buffer[event_start + 6..event_end - 2].trim();
-
-                                if event_data == "[DONE]" {
-                                    buffer = buffer[event_end..].to_string();
-                                    break;
-                                }
-
-                                if let Ok(event) =
-                                    serde_json::from_str::<MistralStreamResponse>(event_data)
-                                {
-                                    if let Some(choice) = event.choices.first() {
-                                        if let Some(text) = &choice.delta.content {
-                                            content.push_str(text);
-                                            on_content(text.clone());
-                                        }
-
-                                        if let Some(tool_deltas) = &choice.delta.tool_calls {
-                                            for delta in tool_deltas {
-                                                let index = match delta.index {
-                                                    Some(index) => index,
-                                                    None => continue,
-                                                };
-                                                let entry = tool_calls.entry(index).or_default();
-                                                if let Some(id) = &delta.id {
-                                                    entry.id = Some(id.clone());
-                                                }
-                                                if let Some(call_type) = &delta.call_type {
-                                                    if call_type != "function" {
-                                                        continue;
-                                                    }
-                                                }
-                                                if let Some(function) = &delta.function {
-                                                    if let Some(name) = &function.name {
-                                                        entry.name = Some(name.clone());
-                                                    }
-                                                    if let Some(arguments) = &function.arguments {
-                                                        entry.arguments.push_str(arguments);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if event.usage.is_some() {
-                                        usage_info = event.usage;
-                                    }
-                                }
-
-                                buffer = buffer[event_end..].to_string();
-                            } else {
-                                break;
+                if let Some(tool_deltas) = &choice.delta.tool_calls {
+                    for delta in tool_deltas {
+                        let Some(index) = delta.index else {
+                            continue;
+                        };
+                        let entry = tool_calls.entry(index).or_default();
+                        if let Some(id) = &delta.id {
+                            entry.id = Some(id.clone());
+                        }
+                        if let Some(call_type) = &delta.call_type {
+                            if call_type != "function" {
+                                continue;
+                            }
+                        }
+                        if let Some(function) = &delta.function {
+                            if let Some(name) = &function.name {
+                                entry.name = Some(name.clone());
+                            }
+                            if let Some(arguments) = &function.arguments {
+                                entry.arguments.push_str(arguments);
                             }
                         }
                     }
                 }
-                Err(e) => {
-                    return Err(anyhow::anyhow!("Stream error: {}", e));
-                }
             }
-        }
+
+            if event.usage.is_some() {
+                usage_info = event.usage;
+            }
+            ControlFlow::Continue(())
+        })
+        .await?;
 
         let mut content_blocks = Vec::new();
         if !content.is_empty() {

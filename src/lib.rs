@@ -35,6 +35,7 @@ pub mod setup;
 pub mod skill;
 pub mod subagent;
 pub mod tools;
+pub mod transport;
 pub mod tui;
 pub mod utils;
 pub mod web;
