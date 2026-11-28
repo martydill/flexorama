@@ -6,6 +6,7 @@ import * as path from 'path';
 // We assume we are running from tests/e2e
 const indexHtmlPath = path.resolve(__dirname, '../../../web/index.html');
 const appJsPath = path.resolve(__dirname, '../../../web/app.js');
+const vendorDir = path.resolve(__dirname, '../../../web/vendor');
 
 let indexHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
 const appJs = fs.readFileSync(appJsPath, 'utf-8');
@@ -32,6 +33,21 @@ export async function setupAppMock(page: Page) {
       status: 200,
       contentType: 'application/javascript',
       body: appJs
+    });
+  });
+
+  // Serve vendored third-party assets (highlight.js, Chart.js, stylesheets)
+  await page.route('**/vendor/*', async route => {
+    const name = path.basename(new URL(route.request().url()).pathname);
+    const filePath = path.join(vendorDir, name);
+    if (!fs.existsSync(filePath)) {
+      await route.fulfill({ status: 404, body: 'Not found' });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: name.endsWith('.css') ? 'text/css' : 'application/javascript',
+      body: fs.readFileSync(filePath, 'utf-8')
     });
   });
 
