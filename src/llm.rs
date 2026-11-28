@@ -460,7 +460,7 @@ mod tests {
     async fn routes_anthropic_based_providers() {
         let log = RequestLog::default();
         let app = Router::new()
-            .route("/*path", post(anthropic_handler))
+            .route("/{*path}", post(anthropic_handler))
             .with_state(log.clone());
         configure_no_proxy();
         let base_url = spawn_server(app).await;
@@ -515,7 +515,7 @@ mod tests {
         let log = RequestLog::default();
         // reuse openai handler as mistral is compatible
         let app = Router::new()
-            .route("/*path", post(openai_handler))
+            .route("/{*path}", post(openai_handler))
             .with_state(log.clone());
         configure_no_proxy();
         let base_url = spawn_server(app).await;
@@ -566,7 +566,7 @@ mod tests {
     async fn routes_openai_provider() {
         let log = RequestLog::default();
         let app = Router::new()
-            .route("/*path", post(openai_handler))
+            .route("/{*path}", post(openai_handler))
             .with_state(log.clone());
         configure_no_proxy();
         let base_url = spawn_server(app).await;
@@ -617,7 +617,7 @@ mod tests {
     async fn routes_gemini_provider() {
         let log = RequestLog::default();
         let app = Router::new()
-            .route("/*path", post(gemini_handler))
+            .route("/{*path}", post(gemini_handler))
             .with_state(log.clone());
         configure_no_proxy();
         let base_url = spawn_server(app).await;
@@ -669,7 +669,7 @@ mod tests {
         let log = RequestLog::default();
         // OpenRouter uses OpenAI-compatible API, so use openai_handler
         let app = Router::new()
-            .route("/*path", post(openai_handler))
+            .route("/{*path}", post(openai_handler))
             .with_state(log.clone());
         configure_no_proxy();
         let base_url = spawn_server(app).await;

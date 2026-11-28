@@ -1,6 +1,6 @@
 use crate::agent::Agent;
 use crate::config::Config;
-use agent_client_protocol_schema::SessionId;
+use agent_client_protocol_schema::v1::SessionId;
 use anyhow::Result;
 use log::{info, warn};
 use std::collections::HashMap;

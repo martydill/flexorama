@@ -7,11 +7,14 @@ use crate::acp::types::{
 };
 use crate::agent::Agent;
 use crate::config::Config;
-use agent_client_protocol_schema::{
+use agent_client_protocol_schema::v1::{
     AgentCapabilities, ContentBlock, ContentChunk, Implementation, InitializeResponse,
     McpCapabilities, NewSessionResponse, PromptCapabilities, PromptResponse, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent, V1 as PROTOCOL_V1,
+    SessionNotification, SessionUpdate, StopReason, TextContent,
 };
+use agent_client_protocol_schema::ProtocolVersion;
+
+const PROTOCOL_V1: ProtocolVersion = ProtocolVersion::V1;
 use log::{debug, error, info, warn};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -96,18 +99,12 @@ impl FlexoramaAcpHandler {
     fn send_agent_message_notification(&self, session_id: &str, content: &str) {
         if let Some(ref sender) = self.notification_sender {
             // Build the SessionNotification using official ACP schema types
-            let notification = SessionNotification {
-                session_id: SessionId::from(session_id.to_string()),
-                update: SessionUpdate::AgentMessageChunk(ContentChunk {
-                    content: ContentBlock::Text(TextContent {
-                        text: content.to_string(),
-                        annotations: None,
-                        meta: None,
-                    }),
-                    meta: None,
-                }),
-                meta: None,
-            };
+            let notification = SessionNotification::new(
+                SessionId::from(session_id.to_string()),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(content.to_string()),
+                ))),
+            );
 
             // Convert to JSON-RPC notification
             let json_notification = JsonRpcNotification {
@@ -259,29 +256,22 @@ impl FlexoramaAcpHandler {
         self.initialized = true;
 
         // Build official ACP InitializeResponse
-        let agent_capabilities = AgentCapabilities {
-            load_session: false, // We don't support session loading yet
-            prompt_capabilities: PromptCapabilities {
-                image: false, // We support text prompts
-                audio: false,
-                embedded_context: true, // We support embedded context (file contents, etc.)
-                meta: None,
-            },
-            mcp_capabilities: McpCapabilities::default(), // Default MCP support
-            meta: None,
-        };
+        let agent_capabilities = AgentCapabilities::new()
+            .load_session(false) // We don't support session loading yet
+            .prompt_capabilities(
+                PromptCapabilities::new()
+                    .image(false) // We support text prompts
+                    .audio(false)
+                    .embedded_context(true), // We support embedded context (file contents, etc.)
+            )
+            .mcp_capabilities(McpCapabilities::default()); // Default MCP support
 
-        let response = InitializeResponse {
-            protocol_version: PROTOCOL_V1, // ACP v1
-            agent_capabilities,
-            auth_methods: vec![], // No authentication required
-            agent_info: Some(Implementation {
-                name: "flexorama".to_string(),
-                title: Some("Flexorama".to_string()),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-            }),
-            meta: None,
-        };
+        let response = InitializeResponse::new(PROTOCOL_V1) // ACP v1
+            .agent_capabilities(agent_capabilities)
+            .auth_methods(vec![]) // No authentication required
+            .agent_info(
+                Implementation::new("flexorama", env!("CARGO_PKG_VERSION")).title("Flexorama"),
+            );
 
         Ok(serde_json::to_value(response).unwrap())
     }
@@ -343,11 +333,7 @@ impl FlexoramaAcpHandler {
         );
 
         // Build response using official ACP type
-        let response = NewSessionResponse {
-            session_id,
-            modes: None, // We don't support modes yet
-            meta: None,
-        };
+        let response = NewSessionResponse::new(session_id); // We don't support modes yet
 
         Ok(serde_json::to_value(response).unwrap())
     }
@@ -445,17 +431,11 @@ impl FlexoramaAcpHandler {
                 // Send the response content via session/update notification (ACP compliant)
                 self.send_agent_message_notification(&session_id, &response);
 
-                PromptResponse {
-                    stop_reason: StopReason::EndTurn,
-                    meta: None,
-                }
+                PromptResponse::new(StopReason::EndTurn)
             }
             Err(e) if e.to_string().contains("CANCELLED") => {
                 info!("Session {} prompt cancelled", session_id);
-                PromptResponse {
-                    stop_reason: StopReason::Cancelled,
-                    meta: None,
-                }
+                PromptResponse::new(StopReason::Cancelled)
             }
             Err(e) => {
                 return Err(AcpError::Agent(e));
