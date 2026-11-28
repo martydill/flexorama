@@ -7,7 +7,7 @@ use crate::openai::OpenAIClient;
 use crate::tools::Tool;
 use anyhow::Result;
 use log::{debug, info};
-use reqwest::Client;
+use crate::transport;
 use serde::Deserialize;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -18,7 +18,6 @@ pub struct OpenRouterClient {
     openai_client: OpenAIClient,
     api_key: String,
     base_url: String,
-    http_client: Client,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,7 +63,6 @@ impl OpenRouterClient {
             openai_client,
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
-            http_client: Client::new(),
         }
     }
 
@@ -74,26 +72,18 @@ impl OpenRouterClient {
         let url = format!("{}/models", self.base_url);
         debug!("Fetching models from OpenRouter: {}", url);
 
-        let response = self
-            .http_client
+        let request = transport::client()
             .get(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("HTTP-Referer", "https://flexorama.ai")
             .header("X-Title", "Flexorama")
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await?;
-            return Err(anyhow::anyhow!(
-                "OpenRouter models API error: {} - {}",
-                status,
-                error_text
-            ));
-        }
-
-        let models_response: OpenRouterModelsResponse = response.json().await?;
+            .timeout(std::time::Duration::from_secs(30));
+        let models_response: OpenRouterModelsResponse = transport::send_for_json(
+            request,
+            "OpenRouter models API error",
+            &AtomicBool::new(false),
+        )
+        .await?;
         let models: Vec<String> = models_response.data.iter().map(|m| m.id.clone()).collect();
 
         info!("Fetched {} models from OpenRouter", models.len());
