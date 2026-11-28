@@ -174,22 +174,12 @@ mod fetch_tests {
     use super::*;
     use axum::routing::get;
     use axum::{Json, Router};
-    use tokio::net::TcpListener;
-
-    async fn spawn_server(app: Router) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{}", addr);
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        base_url
-    }
 
     #[tokio::test]
     async fn fetch_models_parses_model_ids() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
 
-        let base_url = spawn_server(Router::new().route(
+        let base_url = crate::tests_support::spawn_test_server(Router::new().route(
             "/models",
             get(|| async {
                 Json(serde_json::json!({
@@ -222,10 +212,9 @@ mod fetch_tests {
 
     #[tokio::test]
     async fn fetch_models_surfaces_api_errors() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
 
-        let base_url = spawn_server(Router::new().route(
+        let base_url = crate::tests_support::spawn_test_server(Router::new().route(
             "/models",
             get(|| async {
                 (

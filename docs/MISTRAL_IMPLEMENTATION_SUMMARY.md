@@ -1,5 +1,7 @@
 Add Mistral as a new provider
 
+> **Update:** `src/mistral.rs` has since been folded into `src/openai.rs`. Mistral is now served by `OpenAIClient::mistral`, an OpenAI client with a Mistral `Dialect` (see `docs/PROVIDER_TRANSPORT.md`).
+
 I have added Mistral as a new LLM provider to the project. This involved the following changes:
 
 1.  **Created `src/mistral.rs`:** Implemented `MistralClient` which handles API communication with Mistral's servers. It supports both standard message creation and streaming, largely mirroring the OpenAI implementation due to API similarities.

@@ -632,8 +632,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_fallback_emits_aggregated_text_via_callback() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");

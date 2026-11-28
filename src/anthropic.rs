@@ -579,8 +579,6 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use serde_json::json;
-    use std::sync::Mutex;
-    use tokio::net::TcpListener;
 
     fn client_at(base_url: &str) -> AnthropicClient {
         AnthropicClient::new("test-key".to_string(), base_url.to_string())
@@ -617,15 +615,6 @@ mod tests {
 
     fn no_cancel() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
-    }
-
-    fn collected_text() -> (Arc<Mutex<Vec<String>>>, Arc<dyn Fn(String) + Send + Sync + 'static>) {
-        let chunks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&chunks);
-        let callback = Arc::new(move |text: String| {
-            sink.lock().expect("sink lock").push(text);
-        }) as Arc<dyn Fn(String) + Send + Sync + 'static>;
-        (chunks, callback)
     }
 
     #[test]
@@ -825,18 +814,6 @@ mod tests {
         assert!(err.to_string().contains("CANCELLED"));
     }
 
-    async fn spawn_server(app: Router) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test server");
-        let addr = listener.local_addr().expect("local addr");
-        let base_url = format!("http://{}", addr);
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve test server");
-        });
-        base_url
-    }
-
     async fn non_streaming_handler(
         OriginalUri(uri): OriginalUri,
         Json(payload): Json<serde_json::Value>,
@@ -852,9 +829,8 @@ mod tests {
 
     #[tokio::test]
     async fn create_message_parses_non_streaming_response() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
-        let base_url = spawn_server(
+        crate::tests_support::bypass_proxy_for_localhost();
+        let base_url = crate::tests_support::spawn_test_server(
             Router::new().route("/v1/messages", post(non_streaming_handler)),
         )
         .await;
@@ -882,15 +858,14 @@ mod tests {
 
     #[tokio::test]
     async fn create_message_surfaces_http_errors() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
         let handler = || async {
             (
                 axum::http::StatusCode::UNAUTHORIZED,
                 "{\"error\":\"invalid api key\"}".to_string(),
             )
         };
-        let base_url = spawn_server(
+        let base_url = crate::tests_support::spawn_test_server(
             Router::new()
                 .route("/v1/messages", post(handler))
                 .route("/messages", post(handler)),
@@ -918,10 +893,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_message_reports_error_envelopes_with_success_false() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
         let handler = || async { Json(json!({ "code": 401, "msg": "bad key", "success": false })) };
-        let base_url = spawn_server(
+        let base_url = crate::tests_support::spawn_test_server(
             Router::new()
                 .route("/v1/messages", post(handler))
                 .route("/messages", post(handler)),
@@ -952,9 +926,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_accumulates_text_deltas() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
-        let base_url = spawn_server(Router::new().route(
+        crate::tests_support::bypass_proxy_for_localhost();
+        let base_url = crate::tests_support::spawn_test_server(Router::new().route(
             "/v1/messages",
             post(|| async {
                 let body = concat!(
@@ -974,7 +947,7 @@ mod tests {
         ))
         .await;
 
-        let (chunks, callback) = collected_text();
+        let (chunks, callback) = crate::tests_support::collected_text();
         let response = client_at(&base_url)
             .create_message_stream(
                 "claude-opus-5",
@@ -999,9 +972,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_assembles_tool_use_from_partial_json() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
-        let base_url = spawn_server(Router::new().route(
+        crate::tests_support::bypass_proxy_for_localhost();
+        let base_url = crate::tests_support::spawn_test_server(Router::new().route(
             "/v1/messages",
             post(|| async {
                 let body = concat!(
@@ -1020,7 +992,7 @@ mod tests {
         ))
         .await;
 
-        let (chunks, callback) = collected_text();
+        let (chunks, callback) = crate::tests_support::collected_text();
         let response = client_at(&base_url)
             .create_message_stream(
                 "claude-opus-5",
@@ -1047,9 +1019,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_accepts_crlf_line_endings() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
-        let base_url = spawn_server(Router::new().route(
+        crate::tests_support::bypass_proxy_for_localhost();
+        let base_url = crate::tests_support::spawn_test_server(Router::new().route(
             "/v1/messages",
             post(|| async {
                 let body = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\"}}\r\n\r\n\
@@ -1064,7 +1035,7 @@ mod tests {
         ))
         .await;
 
-        let (chunks, callback) = collected_text();
+        let (chunks, callback) = crate::tests_support::collected_text();
         let response = client_at(&base_url)
             .create_message_stream(
                 "claude-opus-5",
@@ -1086,9 +1057,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_falls_back_to_plain_json_body() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
-        let base_url = spawn_server(Router::new().route(
+        crate::tests_support::bypass_proxy_for_localhost();
+        let base_url = crate::tests_support::spawn_test_server(Router::new().route(
             "/v1/messages",
             post(|| async {
                 // Not SSE: some proxies return a plain JSON envelope even when streaming
@@ -1100,7 +1070,7 @@ mod tests {
         ))
         .await;
 
-        let (chunks, callback) = collected_text();
+        let (chunks, callback) = crate::tests_support::collected_text();
         let response = client_at(&base_url)
             .create_message_stream(
                 "claude-opus-5",
