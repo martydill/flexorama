@@ -671,36 +671,36 @@ pub async fn launch_web_ui(state: WebState, port: u16) -> Result<()> {
     let protected_routes = Router::new()
         .route("/api/conversations", post(create_conversation))
         .route(
-            "/api/conversations/:id/message",
+            "/api/conversations/{id}/message",
             post(send_message_to_conversation),
         )
         .route(
-            "/api/conversations/:id/message/stream",
+            "/api/conversations/{id}/message/stream",
             post(stream_message_to_conversation),
         )
         .route("/api/models", post(set_model))
         .route("/api/plans", post(create_plan))
-        .route("/api/plans/:id", put(update_plan).delete(delete_plan))
+        .route("/api/plans/{id}", put(update_plan).delete(delete_plan))
         .route("/api/mcp/servers", post(upsert_mcp_server))
         .route(
-            "/api/mcp/servers/:name",
+            "/api/mcp/servers/{name}",
             put(upsert_mcp_server_named).delete(delete_mcp_server),
         )
-        .route("/api/mcp/servers/:name/connect", post(connect_mcp_server))
+        .route("/api/mcp/servers/{name}/connect", post(connect_mcp_server))
         .route(
-            "/api/mcp/servers/:name/disconnect",
+            "/api/mcp/servers/{name}/disconnect",
             post(disconnect_mcp_server),
         )
         .route("/api/agents", post(create_agent))
-        .route("/api/agents/:name", put(update_agent).delete(delete_agent))
+        .route("/api/agents/{name}", put(update_agent).delete(delete_agent))
         .route("/api/agents/active", post(set_active_agent))
         .route("/api/skills", post(create_skill))
-        .route("/api/skills/:name", put(update_skill).delete(delete_skill))
-        .route("/api/skills/:name/activate", post(activate_skill))
-        .route("/api/skills/:name/deactivate", post(deactivate_skill))
+        .route("/api/skills/{name}", put(update_skill).delete(delete_skill))
+        .route("/api/skills/{name}/activate", post(activate_skill))
+        .route("/api/skills/{name}/deactivate", post(deactivate_skill))
         .route("/api/commands", post(create_custom_command))
         .route(
-            "/api/commands/:name",
+            "/api/commands/{name}",
             put(update_custom_command).delete(delete_custom_command),
         )
         .route("/api/permissions/respond", post(resolve_permission_request))
@@ -714,24 +714,24 @@ pub async fn launch_web_ui(state: WebState, port: u16) -> Result<()> {
     let router = Router::new()
         .route("/", get(serve_index))
         .route("/app.js", get(serve_app_js))
-        .route("/vendor/:file", get(serve_vendor_asset))
+        .route("/vendor/{file}", get(serve_vendor_asset))
         .route("/api/health", get(health))
         .route("/api/conversations", get(list_conversations))
         .route("/api/conversations/search", get(search_conversations))
-        .route("/api/conversations/:id", get(get_conversation))
+        .route("/api/conversations/{id}", get(get_conversation))
         .route("/api/models", get(get_models))
         .route("/api/plans", get(list_plans))
-        .route("/api/plans/:id", get(get_plan))
+        .route("/api/plans/{id}", get(get_plan))
         .route("/api/mcp/servers", get(list_mcp_servers))
-        .route("/api/mcp/servers/:name", get(get_mcp_server))
+        .route("/api/mcp/servers/{name}", get(get_mcp_server))
         .route("/api/agents", get(list_agents))
-        .route("/api/agents/:name", get(get_agent))
+        .route("/api/agents/{name}", get(get_agent))
         .route("/api/agents/active", get(get_active_agent))
         .route("/api/skills", get(list_skills))
-        .route("/api/skills/:name", get(get_skill))
+        .route("/api/skills/{name}", get(get_skill))
         .route("/api/skills/active", get(get_active_skills))
         .route("/api/commands", get(list_custom_commands))
-        .route("/api/commands/:name", get(get_custom_command))
+        .route("/api/commands/{name}", get(get_custom_command))
         .route("/api/permissions/pending", get(list_pending_permissions))
         .route("/api/plan-mode", get(get_plan_mode))
         .route("/api/todos", get(list_todos))
@@ -3039,7 +3039,7 @@ mod tests {
             .route("/api/plan-mode", get(get_plan_mode).post(set_plan_mode))
             .route("/api/conversations", get(list_conversations))
             .route("/api/conversations/search", get(search_conversations))
-            .route("/api/conversations/:id", get(get_conversation))
+            .route("/api/conversations/{id}", get(get_conversation))
             .route("/api/plans", get(list_plans).post(create_plan))
             .route("/api/permissions/pending", get(list_pending_permissions))
             .route("/api/permissions/respond", post(resolve_permission_request))
@@ -3048,31 +3048,31 @@ mod tests {
                 get(list_mcp_servers).post(upsert_mcp_server),
             )
             .route(
-                "/api/mcp/servers/:name",
+                "/api/mcp/servers/{name}",
                 get(get_mcp_server)
                     .put(upsert_mcp_server_named)
                     .delete(delete_mcp_server),
             )
             .route("/api/agents", get(list_agents).post(create_agent))
             .route(
-                "/api/agents/:name",
+                "/api/agents/{name}",
                 get(get_agent).put(update_agent).delete(delete_agent),
             )
             .route("/api/agents/active", get(get_active_agent))
             .route("/api/skills", get(list_skills).post(create_skill))
             .route(
-                "/api/skills/:name",
+                "/api/skills/{name}",
                 get(get_skill).put(update_skill).delete(delete_skill),
             )
-            .route("/api/skills/:name/activate", post(activate_skill))
-            .route("/api/skills/:name/deactivate", post(deactivate_skill))
+            .route("/api/skills/{name}/activate", post(activate_skill))
+            .route("/api/skills/{name}/deactivate", post(deactivate_skill))
             .route("/api/skills/active", get(get_active_skills))
             .route(
                 "/api/commands",
                 get(list_custom_commands).post(create_custom_command),
             )
             .route(
-                "/api/commands/:name",
+                "/api/commands/{name}",
                 get(get_custom_command)
                     .put(update_custom_command)
                     .delete(delete_custom_command),
@@ -3609,7 +3609,7 @@ mod tests {
             .expect("create plan");
 
         let router = Router::new()
-            .route("/api/plans/:id", get(get_plan))
+            .route("/api/plans/{id}", get(get_plan))
             .with_state(state);
         let request = axum::http::Request::builder()
             .uri(&format!("/api/plans/{}", plan_id))
@@ -3627,7 +3627,7 @@ mod tests {
     async fn test_get_plan_not_found() {
         let state = build_test_state().await;
         let router = Router::new()
-            .route("/api/plans/:id", get(get_plan))
+            .route("/api/plans/{id}", get(get_plan))
             .with_state(state);
         let request = axum::http::Request::builder()
             .uri("/api/plans/missing-plan-id")
@@ -3648,7 +3648,7 @@ mod tests {
             .expect("create plan");
 
         let router = Router::new()
-            .route("/api/plans/:id", put(update_plan))
+            .route("/api/plans/{id}", put(update_plan))
             .with_state(state);
         let request = axum::http::Request::builder()
             .uri(&format!("/api/plans/{}", plan_id))
@@ -3675,7 +3675,7 @@ mod tests {
             .expect("create plan");
 
         let router = Router::new()
-            .route("/api/plans/:id", delete(delete_plan))
+            .route("/api/plans/{id}", delete(delete_plan))
             .with_state(state.clone());
         let request = axum::http::Request::builder()
             .uri(&format!("/api/plans/{}", plan_id))
@@ -3790,7 +3790,7 @@ mod tests {
     async fn test_get_mcp_server_not_found() {
         let state = build_test_state().await;
         let router = Router::new()
-            .route("/api/mcp/servers/:name", get(get_mcp_server))
+            .route("/api/mcp/servers/{name}", get(get_mcp_server))
             .with_state(state);
         let request = axum::http::Request::builder()
             .uri("/api/mcp/servers/missing-server")
@@ -3903,7 +3903,7 @@ mod tests {
     async fn test_get_agent_not_found() {
         let state = build_test_state().await;
         let router = Router::new()
-            .route("/api/agents/:name", get(get_agent))
+            .route("/api/agents/{name}", get(get_agent))
             .with_state(state);
         let request = axum::http::Request::builder()
             .uri("/api/agents/missing-agent")
@@ -3970,7 +3970,7 @@ mod tests {
             .expect("save agent");
 
         let router = Router::new()
-            .route("/api/agents/:name", delete(delete_agent))
+            .route("/api/agents/{name}", delete(delete_agent))
             .with_state(state.clone());
         let request = axum::http::Request::builder()
             .uri("/api/agents/test-agent")

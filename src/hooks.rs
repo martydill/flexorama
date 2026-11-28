@@ -1284,7 +1284,10 @@ fn hash_file(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let bytes =
         fs::read(path).with_context(|| format!("Failed to read hooks {}", path.display()))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    Ok(Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect())
 }
 
 fn read_trust_store_at(store: &Path) -> HashMap<String, String> {

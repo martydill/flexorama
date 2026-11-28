@@ -2466,7 +2466,7 @@ impl McpConnection {
             writer.write_all(b"\n").await?;
             writer.flush().await?;
         } else if let Some(websocket) = &mut self.websocket {
-            websocket.send(Message::Text(request_json)).await?;
+            websocket.send(Message::Text(request_json.into())).await?;
         } else {
             return Err(anyhow::anyhow!("No connection available"));
         }
@@ -2542,7 +2542,7 @@ impl McpConnection {
             writer.write_all(b"\n").await?;
             writer.flush().await?;
         } else if let Some(websocket) = &mut self.websocket {
-            websocket.send(Message::Text(notification_json)).await?;
+            websocket.send(Message::Text(notification_json.into())).await?;
         } else {
             return Err(anyhow::anyhow!("No connection available"));
         }

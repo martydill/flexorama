@@ -12,45 +12,45 @@ name = "flx"
 path = "src/main.rs" 
 
 [dependencies]
-tokio = { version = "1.0", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.11", features = ["json", "stream"] }
-clap = { version = "4.0", features = ["derive"] }
+reqwest = { version = "0.13", features = ["json", "stream", "form"] }
+clap = { version = "4.6", features = ["derive"] }
 anyhow = "1.0"
-colored = "2.0"
-dirs = "5.0"
-dialoguer = "0.10"
-shellexpand = "3.0"
-regex = "1.0"
-base64 = "0.22"
-path-absolutize = "3.0"
-uuid = { version = "1.0", features = ["v4"] }
-axum = { version = "0.7", features = ["macros", "json"] }
-toml = "0.8"
+colored = "3.1"
+dirs = "7.0"
+dialoguer = "0.12"
+shellexpand = "3.1"
+regex = "1.13"
+base64 = "0.23"
+path-absolutize = "4.0"
+uuid = { version = "1.29", features = ["v4"] }
+axum = { version = "0.8", features = ["macros", "json"] }
+toml = "1.2"
 log = { version = "0.4", features = ["std"] }
-indicatif = "0.17"
+indicatif = "0.18"
 futures-util = "0.3"
 tokio-stream = "0.1"
-tokio-tungstenite = "0.20"
-which = "4.0"
+tokio-tungstenite = "0.30"
+which = "8.0"
 glob = "0.3"
 crossterm = "0.29"
 ratatui = "0.30"
-ansi-to-tui = "8.0"
+ansi-to-tui = "9.0"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite", "uuid", "chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde_yaml = "0.9"
 bytes = "1"
-arboard = "3.0"
-tower-http = { version = "0.5", features = ["cors"] }
+arboard = "3.7"
+tower-http = { version = "0.7", features = ["cors"] }
 # ACP support
-agent-client-protocol = "0.6"
-agent-client-protocol-schema = "0.6"
-thiserror = "1.0"
+agent-client-protocol = "5.6"
+agent-client-protocol-schema = "1.22"
+thiserror = "2.0"
 rand = "0.10"
-sha2 = "0.10.9"
-similar = "2.6"
+sha2 = "0.11"
+similar = "3.2"
 
 [dev-dependencies]
 http-body-util = "0.1"
