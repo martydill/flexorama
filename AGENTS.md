@@ -24,16 +24,22 @@ The Flexorama supports the following features:
 - **read_file**: Read the contents of a file
 - **multi_read_files**: Read the contents of multiple files at once (more efficient than reading one by one)
 - **write_file**: Write content to a file (creates if doesn't exist)
-- **edit_file**: Replace specific text in a file with new text
+- **edit_file** (`Edit`): Replace specific text in a file with new text
+- **MultiEdit**: Several replacements in one file, applied in order and atomically (all or none)
+- **WebFetch**: Fetch an http(s) URL and return its content as text (HTML is converted to readable text)
+- **BashOutput**: Read new output from a background shell (started with `Bash` and `run_in_background: true`); omit `shell_id` to list shells
+- **KillShell**: Stop a background shell and its process tree
 - **list_directory**: List contents of a directory
 - **glob**: Find files and directories using glob patterns (read-only); respects .gitignore and skips hidden entries unless the pattern names them (e.g. `.github/**`)
 - **search_in_files**: ripgrep-style content search (read-only): regex or `literal` queries, `case_insensitive`, `glob` / `file_type` filters, `context` / `before_context` / `after_context` lines, and `output_mode` of `content`, `files_with_matches`, or `count`. Respects .gitignore and skips hidden files, `.git`, and binary files (`include_hidden` / `no_ignore` to override)
 - **create_directory**: Create a directory (and parent directories if needed)
 - **delete_file**: Delete a file or directory
-- **bash**: Execute shell commands and return the output (with security)
+- **bash**: Execute shell commands and return the output (with security). Pass `run_in_background: true` for dev servers and long test runs
 - **create_todo**: Create a new todo item in the internal todo list
 - **complete_todo**: Mark a todo item as completed using its ID
 - **list_todos**: List all todo items with their status
+
+**Read before edit**: `Edit`, `MultiEdit` and `Write` (when overwriting an existing file) are refused unless the agent has read the file in the current conversation and it has not changed since. See [docs/TOOL_IMPROVEMENTS.md](docs/TOOL_IMPROVEMENTS.md).
 
 ### Usage Examples
 

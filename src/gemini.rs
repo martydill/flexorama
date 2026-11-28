@@ -2,14 +2,13 @@ use crate::anthropic::{AnthropicResponse, ContentBlock, Message, Usage};
 use crate::config::EffortLevel;
 use crate::tools::Tool;
 use anyhow::Result;
-use log::{debug, error};
-use reqwest::Client;
+use crate::transport;
+use log::debug;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -115,7 +114,6 @@ struct GeminiResponse {
 }
 
 pub struct GeminiClient {
-    client: Arc<OnceLock<Client>>,
     api_key: String,
     base_url: String,
 }
@@ -123,15 +121,9 @@ pub struct GeminiClient {
 impl GeminiClient {
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
-            client: Arc::new(OnceLock::new()),
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
         }
-    }
-
-    /// Get or initialize the HTTP client
-    fn get_client(&self) -> &Client {
-        self.client.get_or_init(|| Client::new())
     }
 
     pub async fn create_message(
@@ -145,9 +137,7 @@ impl GeminiClient {
         _effort: EffortLevel,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<AnthropicResponse> {
-        if cancellation_flag.load(Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("CANCELLED"));
-        }
+        transport::check_cancelled(&cancellation_flag)?;
 
         let request = self.build_request(messages, tools, max_tokens, temperature, system_prompt);
 
@@ -156,29 +146,13 @@ impl GeminiClient {
             self.base_url, model, self.api_key
         );
 
-        debug!("Sending Gemini request to {}", endpoint);
-        let response = self.get_client().post(&endpoint).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        if !status.is_success() {
-            error!("Gemini request failed: {}", status);
-            error!("Response: {}", response_text);
-            return Err(crate::retry::api_error(
-                "Gemini API error",
-                status,
-                &headers,
-                response_text,
-            ));
-        }
-
-        debug!("Gemini raw response: {}", response_text);
-        let parsed: GeminiResponse = serde_json::from_str(&response_text).map_err(|e| {
-            error!("Failed to parse Gemini response: {}", e);
-            e
-        })?;
+        debug!("Sending Gemini request for model {}", model);
+        let parsed: GeminiResponse = transport::send_for_json(
+            transport::client().post(&endpoint).json(&request),
+            "Gemini API error",
+            &cancellation_flag,
+        )
+        .await?;
 
         Ok(self.map_response(parsed))
     }

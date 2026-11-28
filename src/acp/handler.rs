@@ -712,9 +712,9 @@ impl FlexoramaAcpHandler {
             id: "acp-edit".to_string(),
             name: "Edit".to_string(),
             arguments: json!({
-                "file_path": path_str,
-                "old_string": old_string,
-                "new_string": new_string
+                "path": path_str,
+                "old_text": old_string,
+                "new_text": new_string
             }),
         };
 

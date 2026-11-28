@@ -115,6 +115,9 @@ pub struct Agent {
     active_skills: Vec<String>,
     // Todo management
     todos: Arc<AsyncMutex<Vec<crate::tools::create_todo::TodoItem>>>,
+    // Files the model has read (and their contents' hash), used to refuse
+    // edits to files it has not seen or that changed since it read them
+    read_tracker: Arc<crate::tools::read_tracker::ReadTracker>,
     todos_by_conversation:
         Arc<AsyncMutex<HashMap<String, Vec<crate::tools::create_todo::TodoItem>>>>,
     // Available models for the current provider
@@ -217,6 +220,7 @@ impl Agent {
             skill_manager: None,
             active_skills: Vec::new(),
             todos,
+            read_tracker: Arc::new(crate::tools::read_tracker::ReadTracker::new()),
             todos_by_conversation,
             available_models,
             suppress_output: false,
@@ -611,7 +615,8 @@ impl Agent {
     ) {
         use crate::tools::{
             create_bash_tool, create_create_directory_tool, create_delete_file_tool,
-            create_edit_file_tool, create_write_file_tool,
+            create_edit_file_tool, create_multi_edit_tool, create_web_fetch_tool,
+            create_write_file_tool,
         };
 
         // Add Bash tool
@@ -629,6 +634,16 @@ impl Agent {
         if !check_exists || !tools.contains_key("Edit") {
             let edit_file_tool = create_edit_file_tool(file_security_manager.clone(), yolo_mode);
             tools.insert("Edit".to_string(), edit_file_tool);
+        }
+
+        if !check_exists || !tools.contains_key("MultiEdit") {
+            let multi_edit_tool = create_multi_edit_tool(file_security_manager.clone(), yolo_mode);
+            tools.insert("MultiEdit".to_string(), multi_edit_tool);
+        }
+
+        if !check_exists || !tools.contains_key("WebFetch") {
+            let web_fetch_tool = create_web_fetch_tool(file_security_manager.clone(), yolo_mode);
+            tools.insert("WebFetch".to_string(), web_fetch_tool);
         }
 
         if !check_exists || !tools.contains_key("delete_file") {
@@ -1055,97 +1070,42 @@ impl Agent {
                 }
             }
 
-            // Execute tool calls using the new display system
+            // Execute tool calls. Consecutive read-only tools are run concurrently;
+            // anything that can mutate state runs alone, in order.
             let tool_results: Vec<ToolResult> = {
-                let mut results = Vec::new();
-                for call in &tool_calls {
-                    // Check for cancellation before executing each tool
-                    if cancellation_flag.load(Ordering::SeqCst) {
-                        return Err(anyhow::anyhow!("CANCELLED"));
-                    }
-
-                    let mut call_to_run = call.clone();
-
-                    if let Some(hook_manager) = &self.hook_manager {
-                        let hook_decision = hook_manager
-                            .run_pre_tool(
-                                &call.id,
-                                &call.name,
-                                &call_to_run.arguments,
-                                self.conversation_manager.current_conversation_id.as_deref(),
-                                &self.model,
-                            )
-                            .await?;
-                        if hook_decision.action == HookAction::Abort {
-                            let reason = hook_decision
-                                .message
-                                .unwrap_or_else(|| "Hook aborted tool execution.".to_string());
-                            return Err(anyhow!(reason));
+                let readonly_flags: Vec<bool> = {
+                    let registry = self.tool_registry.read().await;
+                    tool_calls
+                        .iter()
+                        .map(|call| registry.is_readonly(&call.name))
+                        .collect()
+                };
+                let mut results = Vec::with_capacity(tool_calls.len());
+                for segment in tool_call_segments(&readonly_flags) {
+                    // Pre-execution phase (hooks, recording, plan mode), in order.
+                    let mut prepared: Vec<(ToolCall, Option<ToolResult>)> =
+                        Vec::with_capacity(segment.len());
+                    for index in segment {
+                        if cancellation_flag.load(Ordering::SeqCst) {
+                            return Err(anyhow::anyhow!("CANCELLED"));
                         }
-                        if let Some(updated_arguments) = hook_decision.updated_arguments {
-                            call_to_run.arguments = updated_arguments;
-                        }
+                        prepared.push(
+                            self.prepare_tool_call(&tool_calls[index], &on_tool_event)
+                                .await?,
+                        );
                     }
 
-                    debug!(
-                        "Executing tool: {} with ID: {}",
-                        call_to_run.name, call_to_run.id
-                    );
-
-                    if let (Some(db), Some(conversation_id)) = (
-                        self.conversation_manager.database_manager.clone(),
-                        self.conversation_manager.current_conversation_id.clone(),
-                    ) {
-                        let args_str = serde_json::to_string(&call_to_run.arguments)
-                            .unwrap_or_else(|_| call_to_run.arguments.to_string());
-                        if let Err(e) = db
-                            .add_tool_call(
-                                &conversation_id,
-                                None,
-                                &call_to_run.id,
-                                &call_to_run.name,
-                                &args_str,
-                            )
-                            .await
-                        {
-                            warn!("Failed to record tool call {}: {}", call_to_run.name, e);
-                        }
-                    }
-
-                    if let Some(callback) = &on_tool_event {
-                        callback(StreamToolEvent {
-                            event: "tool_call".to_string(),
-                            tool_use_id: call_to_run.id.clone(),
-                            name: call_to_run.name.clone(),
-                            input: Some(call_to_run.arguments.clone()),
-                            content: None,
-                            is_error: None,
-                        });
-                    }
-
-                    // Handle plan mode restrictions
-                    if self.plan_mode {
-                        let registry = self.tool_registry.read().await;
-                        if !registry.is_readonly(&call_to_run.name) {
-                            let error_content = format!(
-                                "Plan mode is read-only. Tool '{}' is disabled.",
-                                call_to_run.name
-                            );
-                            results.push(ToolResult {
-                                tool_use_id: call_to_run.id.clone(),
-                                content: error_content,
-                                is_error: true,
-                            });
-                            continue;
-                        }
-                    }
-
-                    // Use the new display system and execute tool. Race it against
-                    // the cancellation flag so ESC stops long-running tools; dropping
-                    // the tool future kills any child process it spawned.
-                    let result = {
-                        let tool_future = self.execute_tool_with_display(&call_to_run);
-                        tokio::pin!(tool_future);
+                    // Execution phase: run every call that wasn't short-circuited,
+                    // concurrently. Race against the cancellation flag so ESC stops
+                    // long-running tools; dropping the futures kills any child
+                    // process they spawned.
+                    let executed: Vec<ToolResult> = {
+                        let futures = prepared
+                            .iter()
+                            .filter(|(_, early)| early.is_none())
+                            .map(|(call, _)| self.execute_tool_with_display(call));
+                        let all = futures_util::future::join_all(futures);
+                        tokio::pin!(all);
                         let cancel_watch = async {
                             loop {
                                 if cancellation_flag.load(Ordering::SeqCst) {
@@ -1155,54 +1115,28 @@ impl Agent {
                             }
                         };
                         tokio::select! {
-                            result = &mut tool_future => result,
+                            executed = &mut all => executed,
                             _ = cancel_watch => {
                                 return Err(anyhow::anyhow!("CANCELLED"));
                             }
                         }
                     };
-                    if let (Some(db), Some(_conversation_id)) = (
-                        self.conversation_manager.database_manager.clone(),
-                        self.conversation_manager.current_conversation_id.clone(),
-                    ) {
-                        if let Err(e) = db
-                            .complete_tool_call(&call_to_run.id, &result.content, result.is_error)
-                            .await
-                        {
-                            warn!("Failed to record tool result {}: {}", call_to_run.name, e);
-                        }
-                    }
-                    if let Some(callback) = &on_tool_event {
-                        callback(StreamToolEvent {
-                            event: "tool_result".to_string(),
-                            tool_use_id: call_to_run.id.clone(),
-                            name: call_to_run.name.clone(),
-                            input: None,
-                            content: Some(result.content.clone()),
-                            is_error: Some(result.is_error),
-                        });
-                    }
 
-                    if let Some(hook_manager) = &self.hook_manager {
-                        let hook_decision = hook_manager
-                            .run_post_tool(
-                                &call_to_run.id,
-                                &call_to_run.name,
-                                &call_to_run.arguments,
-                                &result.content,
-                                result.is_error,
-                                self.conversation_manager.current_conversation_id.as_deref(),
-                                &self.model,
-                            )
-                            .await?;
-                        if hook_decision.action == HookAction::Abort {
-                            let reason = hook_decision.message.unwrap_or_else(|| {
-                                "Hook aborted after tool execution.".to_string()
-                            });
-                            return Err(anyhow!(reason));
+                    // Post-execution phase (recording, events, hooks), in order.
+                    let mut executed = executed.into_iter();
+                    for (call, early) in prepared {
+                        match early {
+                            Some(result) => results.push(result),
+                            None => {
+                                let result = executed
+                                    .next()
+                                    .expect("one executed result per runnable tool call");
+                                self.finish_tool_call(&call, &result, &on_tool_event)
+                                    .await?;
+                                results.push(result);
+                            }
                         }
                     }
-                    results.push(result);
                 }
                 results
             };
@@ -1563,6 +1497,7 @@ impl Agent {
             &messages,
             &tool_calls,
         );
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
 
         Ok(())
@@ -1571,6 +1506,7 @@ impl Agent {
     /// Start a new conversation
     pub async fn start_new_conversation(&mut self) -> Result<String> {
         let id = self.conversation_manager.start_new_conversation().await?;
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
         Ok(id)
     }
@@ -1610,7 +1546,7 @@ impl Agent {
 
         // Start a new conversation for the subagent
         let _ = self.conversation_manager.start_new_conversation().await;
-        self.sync_todos_for_current_conversation().await;
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
 
         // Filter tools based on subagent configuration
@@ -1678,11 +1614,151 @@ impl Agent {
         self.conversation_manager
             .clear_conversation_keep_agents_md()
             .await?;
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
         Ok(())
     }
 
     /// Execute a tool with the new display system
+    /// Run pre-tool hooks, record the call and emit the `tool_call` event.
+    ///
+    /// Returns the (possibly hook-modified) call to run, plus `Some(result)` when the
+    /// call must not be executed (e.g. a non-read-only tool in plan mode).
+    async fn prepare_tool_call(
+        &self,
+        call: &ToolCall,
+        on_tool_event: &Option<Arc<dyn Fn(StreamToolEvent) + Send + Sync + 'static>>,
+    ) -> Result<(ToolCall, Option<ToolResult>)> {
+        let mut call_to_run = call.clone();
+
+        if let Some(hook_manager) = &self.hook_manager {
+            let hook_decision = hook_manager
+                .run_pre_tool(
+                    &call.id,
+                    &call.name,
+                    &call_to_run.arguments,
+                    self.conversation_manager.current_conversation_id.as_deref(),
+                    &self.model,
+                )
+                .await?;
+            if hook_decision.action == HookAction::Abort {
+                let reason = hook_decision
+                    .message
+                    .unwrap_or_else(|| "Hook aborted tool execution.".to_string());
+                return Err(anyhow!(reason));
+            }
+            if let Some(updated_arguments) = hook_decision.updated_arguments {
+                call_to_run.arguments = updated_arguments;
+            }
+        }
+
+        debug!(
+            "Executing tool: {} with ID: {}",
+            call_to_run.name, call_to_run.id
+        );
+
+        if let (Some(db), Some(conversation_id)) = (
+            self.conversation_manager.database_manager.clone(),
+            self.conversation_manager.current_conversation_id.clone(),
+        ) {
+            let args_str = serde_json::to_string(&call_to_run.arguments)
+                .unwrap_or_else(|_| call_to_run.arguments.to_string());
+            if let Err(e) = db
+                .add_tool_call(
+                    &conversation_id,
+                    None,
+                    &call_to_run.id,
+                    &call_to_run.name,
+                    &args_str,
+                )
+                .await
+            {
+                warn!("Failed to record tool call {}: {}", call_to_run.name, e);
+            }
+        }
+
+        if let Some(callback) = on_tool_event {
+            callback(StreamToolEvent {
+                event: "tool_call".to_string(),
+                tool_use_id: call_to_run.id.clone(),
+                name: call_to_run.name.clone(),
+                input: Some(call_to_run.arguments.clone()),
+                content: None,
+                is_error: None,
+            });
+        }
+
+        // Handle plan mode restrictions
+        if self.plan_mode {
+            let registry = self.tool_registry.read().await;
+            if !registry.is_readonly(&call_to_run.name) {
+                let error_content = format!(
+                    "Plan mode is read-only. Tool '{}' is disabled.",
+                    call_to_run.name
+                );
+                let result = ToolResult {
+                    tool_use_id: call_to_run.id.clone(),
+                    content: error_content,
+                    is_error: true,
+                };
+                return Ok((call_to_run, Some(result)));
+            }
+        }
+
+        Ok((call_to_run, None))
+    }
+
+    /// Record the tool result, emit the `tool_result` event and run post-tool hooks.
+    async fn finish_tool_call(
+        &self,
+        call_to_run: &ToolCall,
+        result: &ToolResult,
+        on_tool_event: &Option<Arc<dyn Fn(StreamToolEvent) + Send + Sync + 'static>>,
+    ) -> Result<()> {
+        if let (Some(db), Some(_conversation_id)) = (
+            self.conversation_manager.database_manager.clone(),
+            self.conversation_manager.current_conversation_id.clone(),
+        ) {
+            if let Err(e) = db
+                .complete_tool_call(&call_to_run.id, &result.content, result.is_error)
+                .await
+            {
+                warn!("Failed to record tool result {}: {}", call_to_run.name, e);
+            }
+        }
+        if let Some(callback) = on_tool_event {
+            callback(StreamToolEvent {
+                event: "tool_result".to_string(),
+                tool_use_id: call_to_run.id.clone(),
+                name: call_to_run.name.clone(),
+                input: None,
+                content: Some(result.content.clone()),
+                is_error: Some(result.is_error),
+            });
+        }
+
+        if let Some(hook_manager) = &self.hook_manager {
+            let hook_decision = hook_manager
+                .run_post_tool(
+                    &call_to_run.id,
+                    &call_to_run.name,
+                    &call_to_run.arguments,
+                    &result.content,
+                    result.is_error,
+                    self.conversation_manager.current_conversation_id.as_deref(),
+                    &self.model,
+                )
+                .await?;
+            if hook_decision.action == HookAction::Abort {
+                let reason = hook_decision
+                    .message
+                    .unwrap_or_else(|| "Hook aborted after tool execution.".to_string());
+                return Err(anyhow!(reason));
+            }
+        }
+        Ok(())
+    }
+
     async fn execute_tool_with_display(&self, call: &ToolCall) -> ToolResult {
         if is_todo_tool(&call.name) {
             return self
@@ -1726,8 +1802,40 @@ impl Agent {
         })
     }
 
-    /// Internal tool execution logic (shared between old and new display systems)
+    /// Internal tool execution logic (shared between old and new display systems).
+    /// Enforces read-before-edit around the actual dispatch.
     async fn execute_tool_internal(&self, call: &ToolCall) -> Result<ToolResult> {
+        use crate::tools::read_tracker::{path_modified_by, paths_read_by};
+
+        let modified_path = path_modified_by(call);
+        if let Some(path) = &modified_path {
+            if let Err(message) = self.read_tracker.check_can_modify(&call.name, path).await {
+                return Ok(ToolResult {
+                    tool_use_id: call.id.clone(),
+                    content: message,
+                    is_error: true,
+                });
+            }
+        }
+
+        let result = self.dispatch_tool(call).await;
+
+        if let Ok(tool_result) = &result {
+            if !tool_result.is_error {
+                for path in paths_read_by(call) {
+                    self.read_tracker.record(&path).await;
+                }
+                if let Some(path) = &modified_path {
+                    // The model wrote these contents, so it knows them.
+                    self.read_tracker.record(path).await;
+                }
+            }
+        }
+
+        result
+    }
+
+    async fn dispatch_tool(&self, call: &ToolCall) -> Result<ToolResult> {
         // Handle MCP tools
         if call.name.starts_with("mcp_") {
             if let Some(mcp_manager) = &self.mcp_manager {
@@ -1864,6 +1972,14 @@ impl Agent {
             let result = edit_file(&call_clone, &mut *manager, self.yolo_mode).await;
             drop(manager); // Explicitly drop the lock guard
             result
+        } else if call.name == "MultiEdit" {
+            let file_security_manager = self.file_security_manager.clone();
+            let mut manager = file_security_manager.write().await;
+            crate::tools::multi_edit::multi_edit(call, &mut manager, self.yolo_mode).await
+        } else if call.name == "WebFetch" {
+            let file_security_manager = self.file_security_manager.clone();
+            let mut manager = file_security_manager.write().await;
+            crate::tools::web_fetch::web_fetch(call, &mut manager, self.yolo_mode).await
         } else if call.name == "delete_file" {
             // Handle delete_file tool with security
             let file_security_manager = self.file_security_manager.clone();
@@ -1926,9 +2042,117 @@ fn is_todo_tool(tool_name: &str) -> bool {
     matches!(tool_name, "create_todo" | "complete_todo" | "list_todos")
 }
 
+/// Split tool calls into execution segments, preserving order.
+///
+/// Each maximal run of consecutive read-only calls forms one segment (run
+/// concurrently); every non-read-only call is a segment of its own, so it acts as a
+/// barrier: it sees the effects of everything before it and nothing after it.
+fn tool_call_segments(readonly_flags: &[bool]) -> Vec<Vec<usize>> {
+    let mut segments: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    for (index, &readonly) in readonly_flags.iter().enumerate() {
+        if readonly {
+            current.push(index);
+        } else {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            segments.push(vec![index]);
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_call(name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: format!("{}-call", name),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_require_reading_the_current_file_first() {
+        let agent = Agent::new(Config::default(), "test-model".to_string(), true, false);
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, "alpha beta\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let edit = |old: &str, new: &str| {
+            tool_call(
+                "Edit",
+                serde_json::json!({ "path": p, "old_text": old, "new_text": new }),
+            )
+        };
+
+        // Unread file: Edit, MultiEdit and overwriting Write are refused.
+        let result = agent.execute_tool_internal(&edit("alpha", "ALPHA")).await.unwrap();
+        assert!(result.is_error);
+        assert!(result.content.contains("have not read"), "{}", result.content);
+        let result = agent
+            .execute_tool_internal(&tool_call(
+                "Write",
+                serde_json::json!({ "path": p, "content": "x" }),
+            ))
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha beta\n");
+
+        // After a Read, consecutive edits work without re-reading.
+        let read = agent
+            .execute_tool_internal(&tool_call("Read", serde_json::json!({ "path": p })))
+            .await
+            .unwrap();
+        assert!(!read.is_error, "{}", read.content);
+        let result = agent.execute_tool_internal(&edit("alpha", "ALPHA")).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let result = agent
+            .execute_tool_internal(&tool_call(
+                "MultiEdit",
+                serde_json::json!({ "path": p, "edits": [{ "old_text": "beta", "new_text": "BETA" }] }),
+            ))
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ALPHA BETA\n");
+
+        // A change made outside the agent invalidates the read.
+        std::fs::write(&path, "changed\n").unwrap();
+        let result = agent.execute_tool_internal(&edit("changed", "x")).await.unwrap();
+        assert!(result.is_error);
+        assert!(result.content.contains("changed since"), "{}", result.content);
+
+        // New files can be created without a read.
+        let new_path = dir.path().join("new.txt");
+        let result = agent
+            .execute_tool_internal(&tool_call(
+                "Write",
+                serde_json::json!({ "path": new_path.to_string_lossy(), "content": "hi" }),
+            ))
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+    }
+
+    #[test]
+    fn tool_call_segments_group_consecutive_readonly_calls() {
+        assert!(tool_call_segments(&[]).is_empty());
+        assert_eq!(tool_call_segments(&[true, true, true]), vec![vec![0, 1, 2]]);
+        assert_eq!(tool_call_segments(&[false, false]), vec![vec![0], vec![1]]);
+        assert_eq!(
+            tool_call_segments(&[true, true, false, true, false, false, true, true]),
+            vec![vec![0, 1], vec![2], vec![3], vec![4], vec![5], vec![6, 7]]
+        );
+    }
 
     #[test]
     fn token_usage_tracks_and_resets() {
