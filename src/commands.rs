@@ -867,6 +867,25 @@ pub async fn handle_search_command(
     Ok(())
 }
 
+fn print_untrusted_project_hooks_notice() {
+    if let Some(path) = crate::hooks::project_hooks_path().filter(|p| p.is_file()) {
+        let status = crate::hooks::project_hooks_trust_status(&path);
+        if status != crate::hooks::ProjectHooksTrust::Trusted {
+            app_println!(
+                "{} Project hooks at {} are {} and will not run. Review them, then use '/hooks trust'.",
+                "⚠️".yellow(),
+                path.display(),
+                if status == crate::hooks::ProjectHooksTrust::Changed {
+                    "modified since you trusted them"
+                } else {
+                    "not trusted"
+                }
+            );
+            app_println!();
+        }
+    }
+}
+
 pub fn handle_hooks_command(args: &[&str]) -> Result<()> {
     if args.is_empty() || args[0] == "list" {
         // List all configured hooks
@@ -911,8 +930,10 @@ pub fn handle_hooks_command(args: &[&str]) -> Result<()> {
                     }
                 }
                 app_println!();
+                print_untrusted_project_hooks_notice();
             }
             Ok(None) => {
+                print_untrusted_project_hooks_notice();
                 app_println!("{}", "No hooks configured.".yellow());
                 app_println!();
                 app_println!("Configure hooks in .flexorama/hooks.json");
@@ -944,6 +965,43 @@ pub fn handle_hooks_command(args: &[&str]) -> Result<()> {
                 "Legend: ✓ = exists, – = not found".dimmed()
             );
             app_println!();
+        }
+        "trust" => {
+            let Some(path) = crate::hooks::project_hooks_path().filter(|p| p.is_file()) else {
+                app_println!(
+                    "{}",
+                    "No project hooks file (.flexorama/hooks.json) found.".yellow()
+                );
+                return Ok(());
+            };
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            app_println!(
+                "{} Trusting project hooks at {}",
+                "🪝".cyan(),
+                path.display().to_string().dimmed()
+            );
+            app_println!(
+                "{}",
+                "These commands will run automatically on hook events:".yellow()
+            );
+            app_println!("{}", content);
+            match crate::hooks::trust_project_hooks(&path) {
+                Ok(()) => app_println!(
+                    "{} Project hooks trusted. They take effect in new sessions, and must be re-trusted if the file changes.",
+                    "✓".green()
+                ),
+                Err(e) => app_eprintln!("{} Failed to trust hooks: {}", "✗".red(), e),
+            }
+        }
+        "untrust" => {
+            let Some(path) = crate::hooks::project_hooks_path() else {
+                return Ok(());
+            };
+            match crate::hooks::untrust_project_hooks(&path) {
+                Ok(true) => app_println!("{} Project hooks are no longer trusted.", "✓".green()),
+                Ok(false) => app_println!("{}", "Project hooks were not trusted.".yellow()),
+                Err(e) => app_eprintln!("{} Failed to update trust store: {}", "✗".red(), e),
+            }
         }
         "events" => {
             app_println!("{}", "🪝 Available Hook Events".cyan().bold());

@@ -472,6 +472,12 @@ impl PermissionHub {
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
+// Third-party frontend assets are vendored (not loaded from a CDN) so a
+// compromised CDN cannot inject script into a page that can launch processes.
+const VENDOR_HIGHLIGHT_JS: &str = include_str!("../web/vendor/highlight.min.js");
+const VENDOR_CHART_JS: &str = include_str!("../web/vendor/chart.umd.js");
+const VENDOR_HIGHLIGHT_CSS: &str = include_str!("../web/vendor/github-dark.min.css");
+const VENDOR_NORMALIZE_CSS: &str = include_str!("../web/vendor/modern-normalize.css");
 
 /// Get or create an agent for a specific conversation
 /// This allows multiple conversations to be processed concurrently without blocking
@@ -708,6 +714,7 @@ pub async fn launch_web_ui(state: WebState, port: u16) -> Result<()> {
     let router = Router::new()
         .route("/", get(serve_index))
         .route("/app.js", get(serve_app_js))
+        .route("/vendor/:file", get(serve_vendor_asset))
         .route("/api/health", get(health))
         .route("/api/conversations", get(list_conversations))
         .route("/api/conversations/search", get(search_conversations))
@@ -743,27 +750,136 @@ pub async fn launch_web_ui(state: WebState, port: u16) -> Result<()> {
         )
         .merge(protected_routes)
         .with_state(state)
-        .layer(cors);
+        .layer(cors)
+        .layer(middleware::from_fn(move |request, next| {
+            host_origin_guard(port, request, next)
+        }));
 
     axum::serve(tokio::net::TcpListener::bind(addr).await?, router).await?;
     Ok(())
 }
 
+/// Content-Security-Policy for the web UI. Scripts may only come from this
+/// origin or carry the per-response nonce, so injected markup cannot run code.
+fn content_security_policy(nonce: &str) -> String {
+    format!(
+        "default-src 'self'; \
+         script-src 'self' 'nonce-{nonce}'; \
+         style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+         font-src 'self' https://fonts.gstatic.com; \
+         img-src 'self' data: blob:; \
+         connect-src 'self'; \
+         object-src 'none'; \
+         base-uri 'none'; \
+         form-action 'self'; \
+         frame-ancestors 'none'"
+    )
+}
+
 async fn serve_index(State(state): State<WebState>) -> impl IntoResponse {
     // Generate CSRF token and inject it into the HTML
     let csrf_token = state.csrf_manager.generate_token().await;
+    let nonce = Uuid::new_v4().simple().to_string();
     let html_with_token = INDEX_HTML.replace(
         "</head>",
         &format!(
-            r#"<script>window.FLEXORAMA_CSRF_TOKEN = "{}";</script></head>"#,
-            csrf_token
+            r#"<script nonce="{}">window.FLEXORAMA_CSRF_TOKEN = "{}";</script></head>"#,
+            nonce, csrf_token
         ),
     );
-    Html(html_with_token)
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, content_security_policy(&nonce)),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        Html(html_with_token),
+    )
 }
 
 async fn serve_app_js() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/javascript")], APP_JS)
+}
+
+async fn serve_vendor_asset(Path(file): Path<String>) -> Response {
+    let (content_type, body) = match file.as_str() {
+        "highlight.min.js" => ("application/javascript", VENDOR_HIGHLIGHT_JS),
+        "chart.umd.js" => ("application/javascript", VENDOR_CHART_JS),
+        "github-dark.min.css" => ("text/css", VENDOR_HIGHLIGHT_CSS),
+        "modern-normalize.css" => ("text/css", VENDOR_NORMALIZE_CSS),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Returns true if `host` (a Host header value) names this loopback server.
+/// Rejecting every other host defeats DNS rebinding, where an attacker's domain
+/// is re-pointed at 127.0.0.1 so their page becomes "same-origin" with the UI.
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    ["127.0.0.1", "localhost"]
+        .iter()
+        .any(|name| host == format!("{}:{}", name, port) || (port == 80 && host == *name))
+}
+
+/// Returns true if `origin` (an Origin header value) is this server's own origin.
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    match origin.trim().to_ascii_lowercase().strip_prefix("http://") {
+        Some(host) => is_allowed_host(host, port),
+        None => false,
+    }
+}
+
+/// Rejects requests whose Host is not this loopback server, and state-changing
+/// requests sent from a foreign Origin. Also sets baseline security headers.
+async fn host_origin_guard(port: u16, request: Request<Body>, next: Next) -> Response {
+    let host_ok = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|host| is_allowed_host(host, port))
+        .unwrap_or(false);
+    if !host_ok {
+        return (StatusCode::MISDIRECTED_REQUEST, "Invalid Host header").into_response();
+    }
+
+    let is_safe_method = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if !is_safe_method {
+        if let Some(origin) = request.headers().get(header::ORIGIN) {
+            let origin_ok = origin
+                .to_str()
+                .map(|origin| is_allowed_origin(origin, port))
+                .unwrap_or(false);
+            if !origin_ok {
+                return (StatusCode::FORBIDDEN, "Cross-origin request rejected").into_response();
+            }
+        }
+    }
+
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn health() -> impl IntoResponse {
@@ -4559,5 +4675,83 @@ mod tests {
         assert_eq!(request.message, "Text with empty images");
         assert!(request.images.is_some());
         assert_eq!(request.images.unwrap().len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod host_guard_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[test]
+    fn allowed_hosts_are_loopback_names_on_our_port() {
+        assert!(is_allowed_host("127.0.0.1:3000", 3000));
+        assert!(is_allowed_host("LOCALHOST:3000", 3000));
+        assert!(!is_allowed_host("127.0.0.1:3001", 3000));
+        assert!(!is_allowed_host("evil.example:3000", 3000));
+        assert!(!is_allowed_host("127.0.0.1.evil.example:3000", 3000));
+        assert!(!is_allowed_host("", 3000));
+        assert!(is_allowed_host("localhost", 80));
+    }
+
+    #[test]
+    fn allowed_origins_match_our_server_only() {
+        assert!(is_allowed_origin("http://127.0.0.1:3000", 3000));
+        assert!(is_allowed_origin("http://localhost:3000", 3000));
+        assert!(!is_allowed_origin("https://127.0.0.1:3000", 3000));
+        assert!(!is_allowed_origin("http://evil.example:3000", 3000));
+        assert!(!is_allowed_origin("null", 3000));
+    }
+
+    #[test]
+    fn csp_restricts_scripts_to_self_and_nonce() {
+        let csp = content_security_policy("abc123");
+        assert!(csp.contains("script-src 'self' 'nonce-abc123';"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(!csp.contains("cdn.jsdelivr.net"));
+    }
+
+    #[test]
+    fn index_html_loads_no_third_party_scripts() {
+        assert!(!INDEX_HTML.contains("cdn.jsdelivr.net"));
+        assert!(INDEX_HTML.contains("/vendor/highlight.min.js"));
+        assert!(INDEX_HTML.contains("/vendor/chart.umd.js"));
+    }
+
+    fn guarded_router() -> Router {
+        Router::new()
+            .route("/", get(|| async { "ok" }).post(|| async { "ok" }))
+            .layer(middleware::from_fn(|request, next| {
+                host_origin_guard(3000, request, next)
+            }))
+    }
+
+    async fn status_for(method: &str, host: &str, origin: Option<&str>) -> StatusCode {
+        let mut builder = Request::builder().method(method).uri("/").header("host", host);
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        guarded_router()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn guard_blocks_rebound_hosts_and_foreign_origins() {
+        assert_eq!(status_for("GET", "127.0.0.1:3000", None).await, StatusCode::OK);
+        assert_eq!(
+            status_for("GET", "attacker.example:3000", None).await,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        assert_eq!(
+            status_for("POST", "127.0.0.1:3000", Some("http://127.0.0.1:3000")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_for("POST", "127.0.0.1:3000", Some("http://attacker.example")).await,
+            StatusCode::FORBIDDEN
+        );
     }
 }
