@@ -14,6 +14,22 @@ pub fn get_builtin_tools() -> Vec<Tool> {
         create_multi_read_files_tool(),
         create_search_in_files_tool(),
         create_glob_tool(),
+        crate::tools::background::create_bash_output_tool(),
+        crate::tools::background::create_kill_shell_tool(),
+        Tool {
+            name: "WebFetch".to_string(),
+            description: crate::tools::web_fetch::WEB_FETCH_DESCRIPTION.to_string(),
+            input_schema: crate::tools::web_fetch::web_fetch_schema(),
+            handler: Box::new(crate::tools::web_fetch::web_fetch_sync),
+            metadata: None,
+        },
+        Tool {
+            name: "MultiEdit".to_string(),
+            description: crate::tools::multi_edit::MULTI_EDIT_DESCRIPTION.to_string(),
+            input_schema: crate::tools::multi_edit::multi_edit_schema(),
+            handler: Box::new(crate::tools::multi_edit::multi_edit_sync),
+            metadata: None,
+        },
         // Todo management tools
         Tool {
             name: "create_todo".to_string(),
@@ -108,7 +124,7 @@ pub fn get_builtin_tools() -> Vec<Tool> {
         },
         Tool {
             name: "Edit".to_string(),
-            description: "Replace specific text in a file with new text. old_text must match exactly once unless replace_all is true".to_string(),
+            description: "Replace specific text in a file with new text. old_text must match exactly once unless replace_all is true. The file must have been read in this conversation first.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -171,20 +187,7 @@ pub fn get_builtin_tools() -> Vec<Tool> {
         Tool {
             name: "Bash".to_string(),
             description: "Execute shell commands and return the output (with security)".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command to execute. Stdin is closed, so interactive commands will not wait for input."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "description": "Kill the command if it runs longer than this many milliseconds (default 120000, max 600000)"
-                    }
-                },
-                "required": ["command"]
-            }),
+            input_schema: crate::tools::bash::bash_schema(),
             handler: Box::new(bash_sync),
             metadata: None, // TODO: Add proper metadata
         },
@@ -234,6 +237,10 @@ mod tests {
             "list_todos",
             "Write",
             "Edit",
+            "MultiEdit",
+            "WebFetch",
+            "BashOutput",
+            "KillShell",
             "delete_file",
             "create_directory",
             "Bash",

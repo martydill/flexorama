@@ -26,13 +26,13 @@ fn resolve_timeout(call: &ToolCall) -> Duration {
 /// Kills the command's whole process group when dropped, so that children
 /// spawned by the shell (dev servers, test runners) do not outlive a timeout
 /// or a cancelled conversation.
-struct ProcessGroupGuard {
+pub(crate) struct ProcessGroupGuard {
     #[cfg_attr(not(unix), allow(dead_code))]
-    pid: Option<u32>,
+    pub(crate) pid: Option<u32>,
 }
 
 impl ProcessGroupGuard {
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.pid = None;
     }
 }
@@ -51,7 +51,7 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-fn build_command(command: &str) -> Command {
+pub(crate) fn build_command(command: &str) -> Command {
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut cmd = Command::new("powershell");
@@ -244,6 +244,37 @@ pub async fn bash(
         command.clone()
     };
 
+    let run_in_background = call
+        .arguments
+        .get("run_in_background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if run_in_background {
+        return Ok(
+            match crate::tools::background::spawn_background(&processed_command) {
+                Ok(shell_id) => {
+                    let mut content = format!(
+                        "Started background shell {} for: {}\nUse BashOutput with shell_id \"{}\" to read its output (wait_ms to wait for more), and KillShell to stop it.",
+                        shell_id, command, shell_id
+                    );
+                    if permissions_updated {
+                        content.push_str("\n\n💾 Note: This command has been added to your allowlist and saved to config.");
+                    }
+                    ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error: false,
+                    }
+                }
+                Err(e) => ToolResult {
+                    tool_use_id,
+                    content: e,
+                    is_error: true,
+                },
+            },
+        );
+    }
+
     let timeout = resolve_timeout(call);
     match run_command(&processed_command, timeout).await {
         Ok(RunOutcome::TimedOut) => Ok(ToolResult {
@@ -309,6 +340,27 @@ pub fn bash_sync(
     })
 }
 
+pub fn bash_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": "Shell command to execute. Stdin is closed, so interactive commands will not wait for input."
+            },
+            "timeout_ms": {
+                "type": "integer",
+                "description": "Kill the command if it runs longer than this many milliseconds (default 120000, max 600000). Ignored with run_in_background."
+            },
+            "run_in_background": {
+                "type": "boolean",
+                "description": "Start the command in the background and return a shell id immediately instead of waiting. Use for dev servers, watchers and long test runs; read output with BashOutput and stop with KillShell."
+            }
+        },
+        "required": ["command"]
+    })
+}
+
 pub fn create_bash_tool(
     security_manager: std::sync::Arc<tokio::sync::RwLock<BashSecurityManager>>,
     yolo_mode: bool,
@@ -321,20 +373,7 @@ pub fn create_bash_tool(
         } else {
             "Execute shell commands and return the output (with security)".to_string()
         },
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Shell command to execute. Stdin is closed, so interactive commands will not wait for input."
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "description": "Kill the command if it runs longer than this many milliseconds (default 120000, max 600000)"
-                }
-            },
-            "required": ["command"]
-        }),
+        input_schema: bash_schema(),
         handler: Box::new(move |call: ToolCall| {
             let security_manager = security_manager.clone();
             let yolo_mode = yolo_mode;
@@ -452,6 +491,28 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "child process survived cancellation");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_run_in_background_returns_shell_id() {
+        let call = make_call(json!({ "command": "sleep 5", "run_in_background": true }));
+        let mut security_manager =
+            BashSecurityManager::new(crate::security::BashSecurity::default());
+        let started = std::time::Instant::now();
+        let result = bash(&call, &mut security_manager, true)
+            .await
+            .expect("bash tool call");
+        assert!(!result.is_error, "{}", result.content);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let id = result
+            .content
+            .split_whitespace()
+            .find(|w| w.starts_with("bash_"))
+            .expect("shell id")
+            .to_string();
+        let status = crate::tools::background::kill_shell(&id).await.unwrap();
+        assert_eq!(status, crate::tools::background::ShellStatus::Killed);
     }
 
     #[test]
