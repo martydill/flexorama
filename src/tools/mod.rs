@@ -3,6 +3,7 @@
 #[macro_use]
 pub mod arg_macros;
 
+pub mod background;
 pub mod bash;
 pub mod builtin;
 pub mod complete_todo;
@@ -15,12 +16,15 @@ pub mod glob;
 pub mod list_directory;
 pub mod list_todos;
 pub mod mcp;
+pub mod multi_edit;
 pub mod multi_read_files;
 pub mod path;
 pub mod read_file;
+pub mod read_tracker;
 pub mod search_in_files;
 pub mod security_utils;
 pub mod types;
+pub mod web_fetch;
 pub mod write_file;
 
 // New display system modules
@@ -43,4 +47,6 @@ pub use bash::{bash, create_bash_tool};
 pub use create_directory::{create_create_directory_tool, create_directory};
 pub use delete_file::{create_delete_file_tool, delete_file};
 pub use edit_file::{create_edit_file_tool, edit_file};
+pub use multi_edit::{create_multi_edit_tool, multi_edit};
+pub use web_fetch::{create_web_fetch_tool, web_fetch};
 pub use write_file::{create_write_file_tool, write_file};

@@ -42,6 +42,10 @@ impl Tool {
             "glob" => Box::new(crate::tools::glob::glob_files_sync),
             "Write" => Box::new(crate::tools::write_file::write_file_sync),
             "Edit" => Box::new(crate::tools::edit_file::edit_file_sync),
+            "MultiEdit" => Box::new(crate::tools::multi_edit::multi_edit_sync),
+            "WebFetch" => Box::new(crate::tools::web_fetch::web_fetch_sync),
+            "BashOutput" => Box::new(crate::tools::background::bash_output_sync),
+            "KillShell" => Box::new(crate::tools::background::kill_shell_sync),
             "delete_file" => Box::new(crate::tools::delete_file::delete_file_sync),
             "create_directory" => Box::new(crate::tools::create_directory::create_directory_sync),
             "create_todo" | "complete_todo" | "list_todos" => {

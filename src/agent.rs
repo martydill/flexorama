@@ -115,6 +115,9 @@ pub struct Agent {
     active_skills: Vec<String>,
     // Todo management
     todos: Arc<AsyncMutex<Vec<crate::tools::create_todo::TodoItem>>>,
+    // Files the model has read (and their contents' hash), used to refuse
+    // edits to files it has not seen or that changed since it read them
+    read_tracker: Arc<crate::tools::read_tracker::ReadTracker>,
     todos_by_conversation:
         Arc<AsyncMutex<HashMap<String, Vec<crate::tools::create_todo::TodoItem>>>>,
     // Available models for the current provider
@@ -217,6 +220,7 @@ impl Agent {
             skill_manager: None,
             active_skills: Vec::new(),
             todos,
+            read_tracker: Arc::new(crate::tools::read_tracker::ReadTracker::new()),
             todos_by_conversation,
             available_models,
             suppress_output: false,
@@ -611,7 +615,8 @@ impl Agent {
     ) {
         use crate::tools::{
             create_bash_tool, create_create_directory_tool, create_delete_file_tool,
-            create_edit_file_tool, create_write_file_tool,
+            create_edit_file_tool, create_multi_edit_tool, create_web_fetch_tool,
+            create_write_file_tool,
         };
 
         // Add Bash tool
@@ -629,6 +634,16 @@ impl Agent {
         if !check_exists || !tools.contains_key("Edit") {
             let edit_file_tool = create_edit_file_tool(file_security_manager.clone(), yolo_mode);
             tools.insert("Edit".to_string(), edit_file_tool);
+        }
+
+        if !check_exists || !tools.contains_key("MultiEdit") {
+            let multi_edit_tool = create_multi_edit_tool(file_security_manager.clone(), yolo_mode);
+            tools.insert("MultiEdit".to_string(), multi_edit_tool);
+        }
+
+        if !check_exists || !tools.contains_key("WebFetch") {
+            let web_fetch_tool = create_web_fetch_tool(file_security_manager.clone(), yolo_mode);
+            tools.insert("WebFetch".to_string(), web_fetch_tool);
         }
 
         if !check_exists || !tools.contains_key("delete_file") {
@@ -1563,6 +1578,7 @@ impl Agent {
             &messages,
             &tool_calls,
         );
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
 
         Ok(())
@@ -1571,6 +1587,7 @@ impl Agent {
     /// Start a new conversation
     pub async fn start_new_conversation(&mut self) -> Result<String> {
         let id = self.conversation_manager.start_new_conversation().await?;
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
         Ok(id)
     }
@@ -1610,7 +1627,7 @@ impl Agent {
 
         // Start a new conversation for the subagent
         let _ = self.conversation_manager.start_new_conversation().await;
-        self.sync_todos_for_current_conversation().await;
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
 
         // Filter tools based on subagent configuration
@@ -1678,6 +1695,7 @@ impl Agent {
         self.conversation_manager
             .clear_conversation_keep_agents_md()
             .await?;
+        self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
         Ok(())
     }
@@ -1726,8 +1744,40 @@ impl Agent {
         })
     }
 
-    /// Internal tool execution logic (shared between old and new display systems)
+    /// Internal tool execution logic (shared between old and new display systems).
+    /// Enforces read-before-edit around the actual dispatch.
     async fn execute_tool_internal(&self, call: &ToolCall) -> Result<ToolResult> {
+        use crate::tools::read_tracker::{path_modified_by, paths_read_by};
+
+        let modified_path = path_modified_by(call);
+        if let Some(path) = &modified_path {
+            if let Err(message) = self.read_tracker.check_can_modify(&call.name, path).await {
+                return Ok(ToolResult {
+                    tool_use_id: call.id.clone(),
+                    content: message,
+                    is_error: true,
+                });
+            }
+        }
+
+        let result = self.dispatch_tool(call).await;
+
+        if let Ok(tool_result) = &result {
+            if !tool_result.is_error {
+                for path in paths_read_by(call) {
+                    self.read_tracker.record(&path).await;
+                }
+                if let Some(path) = &modified_path {
+                    // The model wrote these contents, so it knows them.
+                    self.read_tracker.record(path).await;
+                }
+            }
+        }
+
+        result
+    }
+
+    async fn dispatch_tool(&self, call: &ToolCall) -> Result<ToolResult> {
         // Handle MCP tools
         if call.name.starts_with("mcp_") {
             if let Some(mcp_manager) = &self.mcp_manager {
@@ -1864,6 +1914,14 @@ impl Agent {
             let result = edit_file(&call_clone, &mut *manager, self.yolo_mode).await;
             drop(manager); // Explicitly drop the lock guard
             result
+        } else if call.name == "MultiEdit" {
+            let file_security_manager = self.file_security_manager.clone();
+            let mut manager = file_security_manager.write().await;
+            crate::tools::multi_edit::multi_edit(call, &mut manager, self.yolo_mode).await
+        } else if call.name == "WebFetch" {
+            let file_security_manager = self.file_security_manager.clone();
+            let mut manager = file_security_manager.write().await;
+            crate::tools::web_fetch::web_fetch(call, &mut manager, self.yolo_mode).await
         } else if call.name == "delete_file" {
             // Handle delete_file tool with security
             let file_security_manager = self.file_security_manager.clone();
@@ -1929,6 +1987,79 @@ fn is_todo_tool(tool_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_call(name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: format!("{}-call", name),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_require_reading_the_current_file_first() {
+        let agent = Agent::new(Config::default(), "test-model".to_string(), true, false);
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, "alpha beta\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let edit = |old: &str, new: &str| {
+            tool_call(
+                "Edit",
+                serde_json::json!({ "path": p, "old_text": old, "new_text": new }),
+            )
+        };
+
+        // Unread file: Edit, MultiEdit and overwriting Write are refused.
+        let result = agent.execute_tool_internal(&edit("alpha", "ALPHA")).await.unwrap();
+        assert!(result.is_error);
+        assert!(result.content.contains("have not read"), "{}", result.content);
+        let result = agent
+            .execute_tool_internal(&tool_call(
+                "Write",
+                serde_json::json!({ "path": p, "content": "x" }),
+            ))
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha beta\n");
+
+        // After a Read, consecutive edits work without re-reading.
+        let read = agent
+            .execute_tool_internal(&tool_call("Read", serde_json::json!({ "path": p })))
+            .await
+            .unwrap();
+        assert!(!read.is_error, "{}", read.content);
+        let result = agent.execute_tool_internal(&edit("alpha", "ALPHA")).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let result = agent
+            .execute_tool_internal(&tool_call(
+                "MultiEdit",
+                serde_json::json!({ "path": p, "edits": [{ "old_text": "beta", "new_text": "BETA" }] }),
+            ))
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ALPHA BETA\n");
+
+        // A change made outside the agent invalidates the read.
+        std::fs::write(&path, "changed\n").unwrap();
+        let result = agent.execute_tool_internal(&edit("changed", "x")).await.unwrap();
+        assert!(result.is_error);
+        assert!(result.content.contains("changed since"), "{}", result.content);
+
+        // New files can be created without a read.
+        let new_path = dir.path().join("new.txt");
+        let result = agent
+            .execute_tool_internal(&tool_call(
+                "Write",
+                serde_json::json!({ "path": new_path.to_string_lossy(), "content": "hi" }),
+            ))
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+    }
 
     #[test]
     fn token_usage_tracks_and_resets() {

@@ -117,6 +117,41 @@ impl ToolRegistry {
         });
 
         registry.register_tool(ToolMetadata {
+            name: "MultiEdit".to_string(),
+            icon: "🔄",
+            display_format: DisplayFormat::File { show_size: true },
+            readonly: false,
+        });
+
+        registry.register_tool(ToolMetadata {
+            name: "MultiRead".to_string(),
+            icon: "📚",
+            display_format: DisplayFormat::Generic,
+            readonly: true,
+        });
+
+        registry.register_tool(ToolMetadata {
+            name: "WebFetch".to_string(),
+            icon: "🌐",
+            display_format: DisplayFormat::Generic,
+            readonly: true,
+        });
+
+        registry.register_tool(ToolMetadata {
+            name: "BashOutput".to_string(),
+            icon: "📜",
+            display_format: DisplayFormat::Generic,
+            readonly: true,
+        });
+
+        registry.register_tool(ToolMetadata {
+            name: "KillShell".to_string(),
+            icon: "🛑",
+            display_format: DisplayFormat::Generic,
+            readonly: false,
+        });
+
+        registry.register_tool(ToolMetadata {
             name: "delete_file".to_string(),
             icon: "🗑️",
             display_format: DisplayFormat::File { show_size: false },
@@ -241,6 +276,11 @@ mod tests {
             "search_in_files",
             "glob",
             "use_skill",
+            "MultiEdit",
+            "MultiRead",
+            "WebFetch",
+            "BashOutput",
+            "KillShell",
         ] {
             assert!(
                 names.contains(&expected),
@@ -248,14 +288,23 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 15);
     }
 
     #[test]
     fn builtin_readonly_flags_match_tool_semantics() {
         let registry = ToolRegistry::with_builtin_tools();
 
-        for readonly_tool in ["Read", "list_directory", "search_in_files", "glob", "use_skill"] {
+        for readonly_tool in [
+            "Read",
+            "MultiRead",
+            "list_directory",
+            "search_in_files",
+            "glob",
+            "use_skill",
+            "WebFetch",
+            "BashOutput",
+        ] {
             assert!(
                 registry.is_readonly(readonly_tool),
                 "'{}' should be readonly",
@@ -263,7 +312,15 @@ mod tests {
             );
         }
 
-        for mutating_tool in ["Write", "Edit", "delete_file", "create_directory", "Bash"] {
+        for mutating_tool in [
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "delete_file",
+            "create_directory",
+            "Bash",
+            "KillShell",
+        ] {
             assert!(
                 !registry.is_readonly(mutating_tool),
                 "'{}' should not be readonly",

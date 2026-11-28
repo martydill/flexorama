@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::fs;
 
 // Detect the line ending type used in the content
-fn detect_line_ending(content: &str) -> &str {
+pub(crate) fn detect_line_ending(content: &str) -> &str {
     if content.contains("\r\n") {
         "\r\n"
     } else {
@@ -18,7 +18,7 @@ fn detect_line_ending(content: &str) -> &str {
 }
 
 // Convert text to use the specified line ending type
-fn normalize_line_endings(text: &str, line_ending: &str) -> String {
+pub(crate) fn normalize_line_endings(text: &str, line_ending: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', line_ending)
 }
 
@@ -165,7 +165,7 @@ pub fn create_edit_file_tool(
         description: if yolo_mode {
             "Edit a file (YOLO MODE - no security checks)".to_string()
         } else {
-            "Replace specific text in a file with new text. old_text must match exactly once unless replace_all is true".to_string()
+            "Replace specific text in a file with new text. old_text must match exactly once unless replace_all is true. The file must have been read in this conversation first.".to_string()
         },
         input_schema: json!({
             "type": "object",

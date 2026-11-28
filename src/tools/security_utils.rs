@@ -97,6 +97,7 @@ fn get_operation_display_name(operation_name: &str) -> &str {
         "Write" => "write",
         "delete_file" => "delete",
         "Edit" => "edit",
+        "WebFetch" => "web fetch",
         "create_directory" => "create",
         _ => operation_name,
     }
