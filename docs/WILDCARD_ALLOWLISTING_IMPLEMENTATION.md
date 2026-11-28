@@ -241,3 +241,22 @@ The wildcard allowlisting feature has been successfully implemented with:
 - **Backward Compatible**: No breaking changes
 
 The implementation provides users with a powerful and flexible way to manage bash command permissions while maintaining security and usability standards.
+## Compound Commands Are Never Auto-Allowed
+
+Allowlist patterns only auto-approve a single simple command. If a command uses
+shell control syntax outside single quotes — `;`, `&`, `&&`, `|`, `||`, newlines,
+redirection (`>`, `<`), command substitution (`$(...)`, backticks), or subshells /
+groups (`(...)`, `{...}`) — it always requires explicit permission (or is denied when
+`ask_for_permission` is false), even if its first word is on the allowlist. So
+`git *` no longer approves `git log && rm -rf ~`.
+
+The denylist is checked against every simple command in the line, after stripping
+leading environment assignments, wrappers such as `sudo`/`command`/`env`/`xargs`, and
+any path on the program name, so `ls; /bin/rm -rf x` still matches `rm *`. The
+denylist is a best-effort guard; the allowlist-plus-prompt is the real control.
+
+The default allowlist no longer includes `find`, `awk`, `sed`, `sort`, or
+`cargo build/test/check/clippy`, since each can run arbitrary code or write files
+through its own arguments (`find -exec`, `awk 'BEGIN{system(...)}'`, `sed -i`/`e`,
+`sort --compress-program`, build scripts). Existing configs that already list them
+keep them until you remove them with `/permissions`.

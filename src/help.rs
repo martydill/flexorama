@@ -112,6 +112,8 @@ pub fn print_hooks_help() {
     app_println!("  /hooks list                  - List all configured hooks");
     app_println!("  /hooks path                  - Show hook configuration file paths");
     app_println!("  /hooks events                - List all available hook events");
+    app_println!("  /hooks trust                 - Trust this project's .flexorama/hooks.json");
+    app_println!("  /hooks untrust               - Revoke trust for this project's hooks");
     app_println!("  /hooks help                  - Show this help message");
     app_println!();
     app_println!("{}", "Hook Events:".green().bold());
@@ -126,7 +128,7 @@ pub fn print_hooks_help() {
     app_println!("{}", "Configuration:".green().bold());
     app_println!("  Hooks are configured in hooks.json:");
     app_println!("  • ~/.flexorama/hooks.json    (global)");
-    app_println!("  • .flexorama/hooks.json      (project)");
+    app_println!("  • .flexorama/hooks.json      (project, runs only after /hooks trust)");
     app_println!();
     app_println!("{}", "Example hooks.json:".green().bold());
     app_println!(r#"  {{"#);

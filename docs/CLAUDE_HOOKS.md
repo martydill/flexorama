@@ -3,7 +3,7 @@
 Flexorama provides **Claude Code hooks compatibility**. Hook definitions live in:
 
 - `~/.flexorama/hooks.json` (global hooks)
-- `<project>/.flexorama/hooks.json` (project hooks)
+- `<project>/.flexorama/hooks.json` (project hooks — only run after you trust them, see below)
 
 ## Configuration Format
 
@@ -223,6 +223,23 @@ Flexorama automatically detects the best available shell:
 2. POSIX shell (`sh`)
 
 ## Security and Safety Features
+
+### 0. Project Hooks Require Trust
+
+A project's `.flexorama/hooks.json` comes from the repository you are working in,
+which may not be yours (for example, a freshly cloned repo). Project hooks are
+therefore **ignored until you explicitly trust them**:
+
+```
+/hooks list      # shows a warning if project hooks exist but are not trusted
+/hooks trust     # prints the file's contents and trusts it
+/hooks untrust   # revokes trust
+```
+
+Trust is recorded in `~/.flexorama/trusted_hooks.json` as the file's path plus a
+SHA-256 of its content. If the file changes, it is ignored again until you re-run
+`/hooks trust`. Trust takes effect in new sessions. Global hooks in
+`~/.flexorama/hooks.json` are always loaded.
 
 ### 1. Hook Execution Timeout
 

@@ -1,3 +1,16 @@
+// Escape text for safe interpolation into HTML (element content or quoted
+// attribute values). Every dynamic value placed into an innerHTML template must
+// go through this: conversation text, names and descriptions can be influenced
+// by model output or imported config and must never be parsed as markup.
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 const READONLY_TOOLS = ["search_in_files", "glob"];
 const TODO_TOOLS = ["create_todo", "complete_todo", "list_todos"];
 
@@ -313,8 +326,8 @@ function renderConversationList() {
     item.className = "list-item" + (isActive ? " active" : "");
     const streamingIndicator = isStreaming ? '<span style="color: var(--accent); margin-left: 6px;" title="Streaming">●</span>' : '';
     item.innerHTML = `
-      <div style="font-weight:600;">${conv.last_message ? conv.last_message.slice(0, 50) : "new chat"}${streamingIndicator}</div>
-      <small>${new Date(conv.updated_at).toLocaleString()} • ${conv.model}</small>
+      <div style="font-weight:600;">${escapeHtml(conv.last_message ? conv.last_message.slice(0, 50) : "new chat")}${streamingIndicator}</div>
+      <small>${escapeHtml(new Date(conv.updated_at).toLocaleString())} • ${escapeHtml(conv.model)}</small>
     `;
     item.addEventListener("click", () => selectConversation(conv.id));
     list.appendChild(item);
@@ -545,7 +558,7 @@ function renderBlock(block) {
       img.onclick = () => {
         // Open image in new tab when clicked
         const newTab = window.open();
-        newTab.document.body.innerHTML = `<img src="${dataUrl}" style="max-width: 100%; height: auto;">`;
+        newTab.document.body.innerHTML = `<img src="${escapeHtml(dataUrl)}" style="max-width: 100%; height: auto;">`;
       };
     }
     wrapper.appendChild(img);
@@ -1453,8 +1466,8 @@ function renderPlanList() {
     const isActive = String(plan.id) === String(state.activePlanId);
     item.className = "list-item" + (isActive ? " active" : "");
     item.innerHTML = `
-      <div style="font-weight:600;">${plan.title || "Untitled plan"}</div>
-      <small>${new Date(plan.created_at).toLocaleString()}</small>
+      <div style="font-weight:600;">${escapeHtml(plan.title || "Untitled plan")}</div>
+      <small>${escapeHtml(new Date(plan.created_at).toLocaleString())}</small>
     `;
     item.addEventListener("click", () => {
       setPlanForm(plan);
@@ -1685,11 +1698,11 @@ function renderMcpList() {
     item.innerHTML = `
       <div class="flex-between">
         <div>
-          <div style="font-weight:700;">${server.name}</div>
-          <small class="muted">${status}</small>
+          <div style="font-weight:700;">${escapeHtml(server.name)}</div>
+          <small class="muted">${escapeHtml(status)}</small>
         </div>
       </div>
-      <div class="muted" style="margin-top:6px;">${server.config.url || server.config.command || "No endpoint configured"}</div>
+      <div class="muted" style="margin-top:6px;">${escapeHtml(server.config.url || server.config.command || "No endpoint configured")}</div>
     `;
     item.addEventListener("click", () => {
       setMcpForm(server);
@@ -1776,8 +1789,8 @@ function renderAgents() {
     const item = document.createElement("div");
     item.className = "list-item" + (agent.name === state.activeAgentEditing ? " active" : "");
     item.innerHTML = `
-      <div style="font-weight:700;">${agent.name}</div>
-      <small class="muted">${agent.model || "model inherits"} • ${agent.allowed_tools.length} allowed</small>
+      <div style="font-weight:700;">${escapeHtml(agent.name)}</div>
+      <small class="muted">${escapeHtml(agent.model || "model inherits")} • ${escapeHtml(agent.allowed_tools.length)} allowed</small>
     `;
     item.addEventListener("click", () => {
       setAgentForm(agent);
@@ -1944,8 +1957,8 @@ function renderSkills() {
     const activeIndicator = skill.active ? "🟢 " : "";
     item.className = "list-item" + (skill.name === state.activeSkillEditing ? " active" : "");
     item.innerHTML = `
-      <div style="font-weight:700;">${activeIndicator}${skill.name}</div>
-      <small class="muted">${skill.description || "No description"}</small>
+      <div style="font-weight:700;">${escapeHtml(activeIndicator)}${escapeHtml(skill.name)}</div>
+      <small class="muted">${escapeHtml(skill.description || "No description")}</small>
     `;
     item.addEventListener("click", () => {
       setSkillForm(skill);
@@ -2094,8 +2107,8 @@ function renderCommands() {
       "list-item" + (command.name === state.activeCommandEditing ? " active" : "");
     const hint = command.argument_hint ? ` ${command.argument_hint}` : "";
     item.innerHTML = `
-      <div style="font-weight:700;">/${command.name}${hint}</div>
-      <small class="muted">${command.description || "No description"}</small>
+      <div style="font-weight:700;">/${escapeHtml(command.name)}${escapeHtml(hint)}</div>
+      <small class="muted">${escapeHtml(command.description || "No description")}</small>
     `;
     item.addEventListener("click", () => {
       setCommandForm(command);

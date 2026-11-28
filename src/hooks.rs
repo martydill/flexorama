@@ -199,8 +199,30 @@ impl HookManager {
         }
 
         let project_flexorama = project_root.join(".flexorama");
-        if manager.load_from_flexorama_dir(&project_flexorama, "project")? {
-            loaded = true;
+        let is_home_dir = dirs::home_dir()
+            .map(|home| paths_equal(&home.join(".flexorama"), &project_flexorama))
+            .unwrap_or(false);
+        if !is_home_dir {
+            let project_hooks = project_flexorama.join("hooks.json");
+            if project_hooks.is_file() {
+                // Project hooks come from the repository being worked on, which may be
+                // untrusted (e.g. a freshly cloned repo). Only run them after the user
+                // has explicitly trusted this exact file content via `/hooks trust`.
+                match project_hooks_trust_status(&project_hooks) {
+                    ProjectHooksTrust::Trusted => {
+                        if manager.load_from_flexorama_dir(&project_flexorama, "project")? {
+                            loaded = true;
+                        }
+                    }
+                    status => {
+                        warn!(
+                            "Ignoring {} project hooks at {}. Review the file, then run '/hooks trust' to enable them.",
+                            if status == ProjectHooksTrust::Changed { "modified" } else { "untrusted" },
+                            project_hooks.display()
+                        );
+                    }
+                }
+            }
         }
 
         if loaded {
@@ -1225,5 +1247,147 @@ mod tests {
         assert!(paths.iter().any(|(label, path, _)| {
             label.contains("Project") && path.ends_with(".flexorama/hooks.json")
         }));
+    }
+}
+
+/// Trust state of a project-level hooks.json file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectHooksTrust {
+    /// The file's current content has been explicitly trusted by the user.
+    Trusted,
+    /// The file was trusted before, but its content has since changed.
+    Changed,
+    /// The file has never been trusted.
+    Untrusted,
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn trusted_hooks_store_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".flexorama").join("trusted_hooks.json"))
+}
+
+fn hooks_store_key(hooks_file: &Path) -> String {
+    hooks_file
+        .canonicalize()
+        .unwrap_or_else(|_| hooks_file.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn hash_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes =
+        fs::read(path).with_context(|| format!("Failed to read hooks {}", path.display()))?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+fn read_trust_store_at(store: &Path) -> HashMap<String, String> {
+    fs::read_to_string(store)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+fn write_trust_store_at(store: &Path, entries: &HashMap<String, String>) -> Result<()> {
+    if let Some(parent) = store.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(store, serde_json::to_string_pretty(entries)?)
+        .with_context(|| format!("Failed to write {}", store.display()))
+}
+
+fn trust_status_with_store(hooks_file: &Path, store: &Path) -> ProjectHooksTrust {
+    let entries = read_trust_store_at(store);
+    match entries.get(&hooks_store_key(hooks_file)) {
+        None => ProjectHooksTrust::Untrusted,
+        Some(trusted_hash) => match hash_file(hooks_file) {
+            Ok(hash) if &hash == trusted_hash => ProjectHooksTrust::Trusted,
+            _ => ProjectHooksTrust::Changed,
+        },
+    }
+}
+
+fn trust_with_store(hooks_file: &Path, store: &Path) -> Result<()> {
+    let hash = hash_file(hooks_file)?;
+    let mut entries = read_trust_store_at(store);
+    entries.insert(hooks_store_key(hooks_file), hash);
+    write_trust_store_at(store, &entries)
+}
+
+fn untrust_with_store(hooks_file: &Path, store: &Path) -> Result<bool> {
+    let mut entries = read_trust_store_at(store);
+    let removed = entries.remove(&hooks_store_key(hooks_file)).is_some();
+    if removed {
+        write_trust_store_at(store, &entries)?;
+    }
+    Ok(removed)
+}
+
+/// Returns whether the given project hooks file is trusted in its current form.
+pub fn project_hooks_trust_status(hooks_file: &Path) -> ProjectHooksTrust {
+    match trusted_hooks_store_path() {
+        Some(store) => trust_status_with_store(hooks_file, &store),
+        None => ProjectHooksTrust::Untrusted,
+    }
+}
+
+/// Path of the current project's hooks.json (whether or not it exists).
+pub fn project_hooks_path() -> Option<PathBuf> {
+    std::env::current_dir()
+        .ok()
+        .map(|dir| dir.join(".flexorama").join("hooks.json"))
+}
+
+/// Mark the current content of a project hooks file as trusted.
+pub fn trust_project_hooks(hooks_file: &Path) -> Result<()> {
+    let store = trusted_hooks_store_path().ok_or_else(|| anyhow!("No home directory found"))?;
+    trust_with_store(hooks_file, &store)
+}
+
+/// Revoke trust for a project hooks file. Returns true if it was trusted.
+pub fn untrust_project_hooks(hooks_file: &Path) -> Result<bool> {
+    let store = trusted_hooks_store_path().ok_or_else(|| anyhow!("No home directory found"))?;
+    untrust_with_store(hooks_file, &store)
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+
+    #[test]
+    fn project_hooks_require_trust_and_reset_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks.json");
+        let store = dir.path().join("store").join("trusted_hooks.json");
+        fs::write(&hooks, r#"{"hooks":{}}"#).unwrap();
+
+        assert_eq!(
+            trust_status_with_store(&hooks, &store),
+            ProjectHooksTrust::Untrusted
+        );
+
+        trust_with_store(&hooks, &store).unwrap();
+        assert_eq!(
+            trust_status_with_store(&hooks, &store),
+            ProjectHooksTrust::Trusted
+        );
+
+        fs::write(&hooks, r#"{"hooks":{"Stop":[]}}"#).unwrap();
+        assert_eq!(
+            trust_status_with_store(&hooks, &store),
+            ProjectHooksTrust::Changed
+        );
+
+        assert!(untrust_with_store(&hooks, &store).unwrap());
+        assert_eq!(
+            trust_status_with_store(&hooks, &store),
+            ProjectHooksTrust::Untrusted
+        );
     }
 }
