@@ -366,7 +366,6 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::Router;
-    use tokio::net::TcpListener;
 
     fn data(events: &[SseEvent]) -> Vec<&str> {
         events.iter().map(|e| e.data.as_str()).collect()
@@ -435,18 +434,9 @@ mod tests {
         assert_eq!(decoder.finish(), None);
     }
 
-    async fn spawn_server(app: Router) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{}", addr)
-    }
-
     #[tokio::test]
     async fn send_maps_failures_to_api_errors() {
-        let base = spawn_server(Router::new().route(
+        let base = crate::tests_support::spawn_test_server(Router::new().route(
             "/fail",
             post(|| async {
                 (
@@ -490,7 +480,7 @@ mod tests {
 
     #[tokio::test]
     async fn streams_sse_and_lines_from_a_server() {
-        let base = spawn_server(
+        let base = crate::tests_support::spawn_test_server(
             Router::new()
                 .route(
                     "/sse",

@@ -193,7 +193,7 @@ mod tests {
     #[serial]
     fn simple_display_show_call_details_is_a_noop() {
         let (out, err) = with_sink(|| {
-            let mut display = SimpleDisplay::new(context(
+            let display = SimpleDisplay::new(context(
                 "Read",
                 DisplayFormat::Generic,
                 json!({ "path": "/tmp/x.txt" }),

@@ -1,8 +1,12 @@
 # Provider Transport Layer
 
-All LLM provider clients (`anthropic.rs`, `openai.rs`, `mistral.rs`, `ollama.rs`,
+All LLM provider clients (`anthropic.rs`, `openai.rs`, `ollama.rs`,
 `gemini.rs`, `openrouter.rs`) share their HTTP plumbing through `src/transport.rs`.
 Provider modules only build their request bodies and map responses.
+
+Mistral has no module of its own: its API is OpenAI-compatible, so it is served
+by `OpenAIClient::mistral`, which uses a `Dialect` that sends `max_tokens`
+(instead of `max_completion_tokens`) and never sends `reasoning_effort`.
 
 ## What lives where
 

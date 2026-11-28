@@ -1,11 +1,12 @@
 use crate::anthropic::{AnthropicResponse, ContentBlock, Message, Usage};
 use crate::config::EffortLevel;
+use crate::openai::parse_arguments;
 use crate::tools::Tool;
 use crate::transport;
 use anyhow::Result;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicBool;
@@ -607,15 +608,6 @@ fn map_messages(messages: Vec<Message>, system_prompt: Option<&String>) -> Vec<O
     }
 
     ollama_messages
-}
-
-fn parse_arguments(arguments: &str) -> Value {
-    let trimmed = arguments.trim();
-    if trimmed.is_empty() {
-        return Value::Object(Map::new());
-    }
-
-    serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(arguments.to_string()))
 }
 
 fn parse_stream_chunk(line: &str) -> Result<ParsedOllamaStreamChunk, serde_json::Error> {
@@ -1394,8 +1386,7 @@ mod streaming_tests {
 
     #[tokio::test]
     async fn fetch_available_models_parses_tags_response() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1414,8 +1405,7 @@ mod streaming_tests {
 
     #[tokio::test]
     async fn fetch_available_models_falls_back_on_error_or_bad_payload() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
 
         let fallback = OllamaClient::fallback_models();
 
@@ -1448,8 +1438,7 @@ mod streaming_tests {
 
     #[tokio::test]
     async fn create_message_parses_non_streaming_response() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1490,8 +1479,7 @@ mod streaming_tests {
 
     #[tokio::test]
     async fn create_message_stream_accumulates_ndjson_chunks() {
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        crate::tests_support::bypass_proxy_for_localhost();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
