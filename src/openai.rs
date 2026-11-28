@@ -206,15 +206,17 @@ impl OpenAIClient {
             .await?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let response_text = response.text().await?;
 
         if !status.is_success() {
             error!("OpenAI request failed: {}", status);
             error!("Response: {}", response_text);
-            return Err(anyhow::anyhow!(
-                "OpenAI API error: {} - {}",
+            return Err(crate::retry::api_error(
+                "OpenAI API error",
                 status,
-                response_text
+                &headers,
+                response_text,
             ));
         }
 
@@ -267,13 +269,15 @@ impl OpenAIClient {
 
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let error_text = response.text().await?;
             error!("OpenAI streaming request failed: {}", status);
             error!("Response: {}", error_text);
-            return Err(anyhow::anyhow!(
-                "OpenAI API error: {} - {}",
+            return Err(crate::retry::api_error(
+                "OpenAI API error",
                 status,
-                error_text
+                &headers,
+                error_text,
             ));
         }
 

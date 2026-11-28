@@ -191,18 +191,30 @@ impl LlmClient {
         effort: EffortLevel,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<LlmResponse> {
-        dispatch_to_provider!(
-            self,
-            create_message,
-            model,
-            messages,
-            tools,
-            max_tokens,
-            temperature,
-            system_prompt,
-            effort,
-            cancellation_flag
+        crate::retry::with_retry(
+            crate::retry::RetryPolicy::default(),
+            cancellation_flag.clone(),
+            || true,
+            || {
+                let messages = messages.clone();
+                let cancellation_flag = cancellation_flag.clone();
+                async move {
+                    dispatch_to_provider!(
+                        self,
+                        create_message,
+                        model,
+                        messages,
+                        tools,
+                        max_tokens,
+                        temperature,
+                        system_prompt,
+                        effort,
+                        cancellation_flag
+                    )
+                }
+            },
         )
+        .await
     }
 
     pub async fn create_message_stream(
@@ -217,19 +229,43 @@ impl LlmClient {
         on_content: Arc<dyn Fn(String) + Send + Sync + 'static>,
         cancellation_flag: Arc<AtomicBool>,
     ) -> Result<LlmResponse> {
-        dispatch_to_provider!(
-            self,
-            create_message_stream,
-            model,
-            messages,
-            tools,
-            max_tokens,
-            temperature,
-            system_prompt,
-            effort,
-            on_content,
-            cancellation_flag
+        // Once any text has been streamed to the user a retry would repeat
+        // it, so only failures before the first chunk are retried.
+        let emitted = Arc::new(AtomicBool::new(false));
+        let tracked_on_content: Arc<dyn Fn(String) + Send + Sync + 'static> = {
+            let emitted = emitted.clone();
+            Arc::new(move |chunk: String| {
+                emitted.store(true, std::sync::atomic::Ordering::SeqCst);
+                on_content(chunk)
+            })
+        };
+
+        crate::retry::with_retry(
+            crate::retry::RetryPolicy::default(),
+            cancellation_flag.clone(),
+            || !emitted.load(std::sync::atomic::Ordering::SeqCst),
+            || {
+                let messages = messages.clone();
+                let on_content = tracked_on_content.clone();
+                let cancellation_flag = cancellation_flag.clone();
+                async move {
+                    dispatch_to_provider!(
+                        self,
+                        create_message_stream,
+                        model,
+                        messages,
+                        tools,
+                        max_tokens,
+                        temperature,
+                        system_prompt,
+                        effort,
+                        on_content,
+                        cancellation_flag
+                    )
+                }
+            },
         )
+        .await
     }
 
     pub fn convert_tool_calls(&self, content_blocks: &[ContentBlock]) -> Vec<ToolCall> {

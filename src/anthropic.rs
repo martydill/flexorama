@@ -218,6 +218,7 @@ impl AnthropicClient {
         // Try the standard endpoint first, then fall back to alternatives if needed
         let endpoints = self.endpoint_candidates();
 
+        let mut last_error = None;
         for endpoint in endpoints.iter() {
             match self
                 .try_endpoint(
@@ -236,28 +237,19 @@ impl AnthropicClient {
                 Ok(response) => {
                     return Ok(response);
                 }
-                Err(_) => {
-                    // Continue to the next endpoint
-                    continue;
+                Err(e) => {
+                    // The API answered with a real error (auth, rate limit,
+                    // overload, bad request): another path would not help.
+                    if crate::retry::is_definitive_api_error(&e) {
+                        return Err(e);
+                    }
+                    // Otherwise try the next endpoint
+                    last_error = Some(e);
                 }
             }
         }
 
-        // If all endpoints failed, return the error from the last attempt
-        let last_endpoint = &endpoints[endpoints.len() - 1];
-        return self
-            .try_endpoint(
-                last_endpoint,
-                model,
-                &messages,
-                tools,
-                max_tokens,
-                temperature,
-                system_prompt,
-                effort,
-                cancellation_flag.clone(),
-            )
-            .await;
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No API endpoints available")))
     }
 
     pub async fn create_message_stream(
@@ -275,6 +267,7 @@ impl AnthropicClient {
         // Try the standard endpoint first, then fall back to alternatives if needed
         let endpoints = self.endpoint_candidates();
 
+        let mut last_error = None;
         for endpoint in endpoints.iter() {
             match self
                 .try_endpoint_stream(
@@ -294,29 +287,19 @@ impl AnthropicClient {
                 Ok(response) => {
                     return Ok(response);
                 }
-                Err(_) => {
-                    // Continue to the next endpoint
-                    continue;
+                Err(e) => {
+                    // The API answered with a real error (auth, rate limit,
+                    // overload, bad request): another path would not help.
+                    if crate::retry::is_definitive_api_error(&e) {
+                        return Err(e);
+                    }
+                    // Otherwise try the next endpoint
+                    last_error = Some(e);
                 }
             }
         }
 
-        // If all endpoints failed, return the error from the last attempt
-        let last_endpoint = &endpoints[endpoints.len() - 1];
-        return self
-            .try_endpoint_stream(
-                last_endpoint,
-                model,
-                &messages,
-                tools,
-                max_tokens,
-                temperature,
-                system_prompt,
-                effort,
-                on_content.clone(),
-                cancellation_flag.clone(),
-            )
-            .await;
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No API endpoints available")))
     }
 
     async fn try_endpoint(
@@ -382,6 +365,7 @@ impl AnthropicClient {
 
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let error_text = response.text().await?;
             error!("API Request Failed:");
             error!("  Endpoint: {}", endpoint);
@@ -389,7 +373,7 @@ impl AnthropicClient {
             error!("  Model: {}", model);
             error!("  Error Response: {}", error_text);
             error!("  Request headers: x-api-key=[REDACTED], anthropic-version=2023-06-01");
-            return Err(anyhow::anyhow!("API error: {} - {}", status, error_text));
+            return Err(crate::retry::api_error("API error", status, &headers, error_text));
         }
 
         // Get the response text
@@ -500,6 +484,7 @@ impl AnthropicClient {
 
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let error_text = response.text().await?;
             error!("API Request Failed:");
             error!("  Endpoint: {}", endpoint);
@@ -507,7 +492,7 @@ impl AnthropicClient {
             error!("  Model: {}", model);
             error!("  Error Response: {}", error_text);
             error!("  Request headers: x-api-key=[REDACTED], anthropic-version=2023-06-01");
-            return Err(anyhow::anyhow!("API error: {} - {}", status, error_text));
+            return Err(crate::retry::api_error("API error", status, &headers, error_text));
         }
 
         // Process the streaming response

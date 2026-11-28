@@ -160,15 +160,17 @@ impl GeminiClient {
         let response = self.get_client().post(&endpoint).json(&request).send().await?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let response_text = response.text().await?;
 
         if !status.is_success() {
             error!("Gemini request failed: {}", status);
             error!("Response: {}", response_text);
-            return Err(anyhow::anyhow!(
-                "Gemini API error: {} - {}",
+            return Err(crate::retry::api_error(
+                "Gemini API error",
                 status,
-                response_text
+                &headers,
+                response_text,
             ));
         }
 

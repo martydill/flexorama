@@ -29,6 +29,7 @@ pub mod ollama;
 pub mod openai;
 pub mod openrouter;
 pub mod processing;
+pub mod retry;
 pub mod security;
 pub mod setup;
 pub mod skill;

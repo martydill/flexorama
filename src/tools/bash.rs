@@ -3,8 +3,101 @@ use crate::tools::types::{Tool, ToolCall, ToolResult};
 use anyhow::Result;
 use log::{debug, info};
 use serde_json::json;
-use std::process::Command;
-use tokio::task;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+
+/// Default time a command may run before it is killed.
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Upper bound on a caller-supplied timeout.
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+
+fn resolve_timeout(call: &ToolCall) -> Duration {
+    let ms = call
+        .arguments
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .min(MAX_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+/// Kills the command's whole process group when dropped, so that children
+/// spawned by the shell (dev servers, test runners) do not outlive a timeout
+/// or a cancelled conversation.
+struct ProcessGroupGuard {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", pid)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn build_command(command: &str) -> Command {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        cmd
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", command]);
+        cmd
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    // Put the shell in its own process group so the whole tree can be killed.
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    cmd
+}
+
+enum RunOutcome {
+    Finished(std::process::Output),
+    TimedOut,
+}
+
+async fn run_command(command: &str, timeout: Duration) -> std::io::Result<RunOutcome> {
+    let child = build_command(command).spawn()?;
+    let mut guard = ProcessGroupGuard { pid: child.id() };
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => {
+            // The shell exited normally; leave any intentionally backgrounded
+            // processes alone.
+            guard.disarm();
+            Ok(RunOutcome::Finished(output))
+        }
+        Ok(Err(e)) => Err(e),
+        // Dropping the guard (and the child future) kills the process group.
+        Err(_) => Ok(RunOutcome::TimedOut),
+    }
+}
 
 // Convert Unix command separators to Windows PowerShell equivalents
 // This function properly handles quoted strings, escape sequences, and complex command structures
@@ -151,33 +244,19 @@ pub async fn bash(
         command.clone()
     };
 
-    // Execute the command using tokio::task to spawn blocking operation
-    let command_clone = processed_command.clone();
-    match task::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        {
-            // Use PowerShell for better command handling on Windows
-            // For multiple commands, we need to use -Command with proper PowerShell syntax
-            let mut cmd = Command::new("powershell");
-
-            // If the command contains semicolons, it's likely multiple commands
-            if command_clone.contains(';') {
-                cmd.args(["-Command", &command_clone]);
-            } else {
-                // For single commands, we can use -Command as well for consistency
-                cmd.args(["-Command", &command_clone]);
-            }
-
-            cmd.output()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Command::new("bash").args(["-c", &command_clone]).output()
-        }
-    })
-    .await
-    {
-        Ok(Ok(output)) => {
+    let timeout = resolve_timeout(call);
+    match run_command(&processed_command, timeout).await {
+        Ok(RunOutcome::TimedOut) => Ok(ToolResult {
+            tool_use_id,
+            content: format!(
+                "Command timed out after {} ms and was killed: {}\nIf it is expected to run longer, retry with a larger timeout_ms (max {} ms).",
+                timeout.as_millis(),
+                command,
+                MAX_TIMEOUT_MS
+            ),
+            is_error: true,
+        }),
+        Ok(RunOutcome::Finished(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -209,14 +288,9 @@ pub async fn bash(
                 is_error: !output.status.success(),
             })
         }
-        Ok(Err(e)) => Ok(ToolResult {
-            tool_use_id,
-            content: format!("Error executing command '{}': {}", command, e),
-            is_error: true,
-        }),
         Err(e) => Ok(ToolResult {
             tool_use_id,
-            content: format!("Task join error: {}", e),
+            content: format!("Error executing command '{}': {}", command, e),
             is_error: true,
         }),
     }
@@ -252,7 +326,11 @@ pub fn create_bash_tool(
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to execute"
+                    "description": "Shell command to execute. Stdin is closed, so interactive commands will not wait for input."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Kill the command if it runs longer than this many milliseconds (default 120000, max 600000)"
                 }
             },
             "required": ["command"]
@@ -325,5 +403,72 @@ mod tests {
         assert!(result.is_err());
         let error = result.expect_err("expected missing command error");
         assert!(error.to_string().contains("Missing 'command' argument"));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_kills_command_after_timeout() {
+        let call = make_call(json!({ "command": "sleep 30", "timeout_ms": 200 }));
+        let mut security_manager =
+            BashSecurityManager::new(crate::security::BashSecurity::default());
+        let started = std::time::Instant::now();
+        let result = bash(&call, &mut security_manager, true)
+            .await
+            .expect("bash tool call");
+
+        assert!(result.is_error);
+        assert!(result.content.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_does_not_wait_for_stdin() {
+        let call = make_call(json!({ "command": "cat", "timeout_ms": 5000 }));
+        let mut security_manager =
+            BashSecurityManager::new(crate::security::BashSecurity::default());
+        let result = bash(&call, &mut security_manager, true)
+            .await
+            .expect("bash tool call");
+
+        assert!(!result.is_error);
+        assert!(result.content.contains("Exit code: 0"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_bash_future_kills_child_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let command = format!("sleep 1 && touch {}", marker.display());
+        let call = make_call(json!({ "command": command }));
+        let mut security_manager =
+            BashSecurityManager::new(crate::security::BashSecurity::default());
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            bash(&call, &mut security_manager, true),
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "child process survived cancellation");
+    }
+
+    #[test]
+    fn resolve_timeout_defaults_and_clamps() {
+        assert_eq!(
+            resolve_timeout(&make_call(json!({ "command": "x" }))),
+            Duration::from_millis(DEFAULT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            resolve_timeout(&make_call(
+                json!({ "command": "x", "timeout_ms": 999_999_999 })
+            )),
+            Duration::from_millis(MAX_TIMEOUT_MS)
+        );
+        assert_eq!(
+            resolve_timeout(&make_call(json!({ "command": "x", "timeout_ms": 1500 }))),
+            Duration::from_millis(1500)
+        );
     }
 }

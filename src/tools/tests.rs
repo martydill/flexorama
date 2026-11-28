@@ -833,7 +833,7 @@ async fn Edit_handles_nonexistent_file() {
 }
 
 #[tokio::test]
-async fn Edit_replaces_all_occurrences() {
+async fn Edit_replaces_whole_file_match() {
     let temp = temp_dir();
     let file_path = temp.path().join("multi.txt");
     tokio::fs::write(&file_path, "foo bar foo baz foo")
@@ -856,6 +856,81 @@ async fn Edit_replaces_all_occurrences() {
 
     let contents = tokio::fs::read_to_string(&file_path).await.unwrap();
     assert_eq!(contents, "replaced");
+}
+
+#[tokio::test]
+async fn Edit_rejects_ambiguous_match_without_replace_all() {
+    let temp = temp_dir();
+    let file_path = temp.path().join("ambiguous.txt");
+    tokio::fs::write(&file_path, "foo bar foo baz foo")
+        .await
+        .unwrap();
+    let mut file_security_manager = new_file_security_manager();
+
+    let call = make_call(
+        "Edit",
+        json!({
+            "path": file_path.to_string_lossy(),
+            "old_text": "foo",
+            "new_text": "qux",
+        }),
+    );
+    let result = edit_file(&call, &mut file_security_manager, true)
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert!(result.content.contains("matches 3 locations"));
+
+    let contents = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(contents, "foo bar foo baz foo");
+}
+
+#[tokio::test]
+async fn Edit_replace_all_replaces_every_occurrence() {
+    let temp = temp_dir();
+    let file_path = temp.path().join("replace_all.txt");
+    tokio::fs::write(&file_path, "foo bar foo baz foo")
+        .await
+        .unwrap();
+    let mut file_security_manager = new_file_security_manager();
+
+    let call = make_call(
+        "Edit",
+        json!({
+            "path": file_path.to_string_lossy(),
+            "old_text": "foo",
+            "new_text": "qux",
+            "replace_all": true,
+        }),
+    );
+    let result = edit_file(&call, &mut file_security_manager, true)
+        .await
+        .unwrap();
+    assert!(!result.is_error);
+
+    let contents = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(contents, "qux bar qux baz qux");
+}
+
+#[tokio::test]
+async fn Edit_rejects_empty_old_text() {
+    let temp = temp_dir();
+    let file_path = temp.path().join("empty_old.txt");
+    tokio::fs::write(&file_path, "content").await.unwrap();
+    let mut file_security_manager = new_file_security_manager();
+
+    let call = make_call(
+        "Edit",
+        json!({
+            "path": file_path.to_string_lossy(),
+            "old_text": "",
+            "new_text": "x",
+        }),
+    );
+    let result = edit_file(&call, &mut file_security_manager, true)
+        .await
+        .unwrap();
+    assert!(result.is_error);
 }
 
 #[tokio::test]

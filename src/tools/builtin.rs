@@ -108,7 +108,7 @@ pub fn get_builtin_tools() -> Vec<Tool> {
         },
         Tool {
             name: "Edit".to_string(),
-            description: "Replace specific text in a file with new text".to_string(),
+            description: "Replace specific text in a file with new text. old_text must match exactly once unless replace_all is true".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -123,6 +123,10 @@ pub fn get_builtin_tools() -> Vec<Tool> {
                     "new_text": {
                         "type": "string",
                         "description": "New text to replace with"
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence of old_text (default false). When false, old_text must match exactly once."
                     }
                 },
                 "required": ["path", "old_text", "new_text"]
@@ -172,7 +176,11 @@ pub fn get_builtin_tools() -> Vec<Tool> {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to execute"
+                        "description": "Shell command to execute. Stdin is closed, so interactive commands will not wait for input."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Kill the command if it runs longer than this many milliseconds (default 120000, max 600000)"
                     }
                 },
                 "required": ["command"]
