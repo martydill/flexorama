@@ -24,6 +24,7 @@ pub mod read_tracker;
 pub mod search_in_files;
 pub mod security_utils;
 pub mod types;
+pub mod walk;
 pub mod web_fetch;
 pub mod write_file;
 
