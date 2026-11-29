@@ -6,10 +6,12 @@ import * as path from 'path';
 // We assume we are running from tests/e2e
 const indexHtmlPath = path.resolve(__dirname, '../../../web/index.html');
 const appJsPath = path.resolve(__dirname, '../../../web/app.js');
+const themeJsPath = path.resolve(__dirname, '../../../web/theme.js');
 const vendorDir = path.resolve(__dirname, '../../../web/vendor');
 
 let indexHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
 const appJs = fs.readFileSync(appJsPath, 'utf-8');
+const themeJs = fs.readFileSync(themeJsPath, 'utf-8');
 
 // Inject dummy CSRF token
 indexHtml = indexHtml.replace(
@@ -33,6 +35,15 @@ export async function setupAppMock(page: Page) {
       status: 200,
       contentType: 'application/javascript',
       body: appJs
+    });
+  });
+
+  // Serve theme bootstrap (loaded from <head>)
+  await page.route('**/theme.js', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: themeJs
     });
   });
 

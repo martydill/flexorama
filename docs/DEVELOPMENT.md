@@ -107,3 +107,30 @@ Logging goes through the `log` crate and `output::init_logger`. The default leve
 `--verbose` or `RUST_LOG` raises it. Use `debug!` for internal detail and `app_println!` for
 user-facing output, and never print raw API traffic at the default level. In ACP mode stdout
 carries JSON-RPC, so logs go to stderr.
+
+## Web UI themes
+
+Themes live in two places:
+
+- `web/theme.js` holds the theme registry (`id`, display `name`, `scheme` of `light` or
+  `dark`). It loads synchronously from `<head>` and sets `data-theme` and `data-scheme` on
+  `<html>` before the first paint. `app.js` reaches it through `window.FlexoramaThemes` to
+  fill the theme selector, switch themes and read tokens.
+- `web/index.html` holds each theme's CSS. The defaults (Classic Dark) are on
+  `:root, :root[data-theme="dark"]`. Every other theme is a `:root[data-theme="<id>"]` block
+  that overrides the custom properties it needs, plus optional `[data-theme="<id>"] …` rules
+  for structural changes.
+
+The tokens are colours (`--bg`, `--surface`, `--panel`, `--border`, `--accent`, `--text` and
+friends), `--accent-contrast` (text on accent fills), `--font-sans`, `--font-mono`,
+`--font-display`, `--font-reading`, `--radius-sm`, `--radius` and `--radius-lg`, chart colours
+(`--chart-text`, `--chart-muted`, `--chart-grid`, `--chart-tooltip-*`, `--chart-slice-border`,
+`--chart-1` … `--chart-7`, read by `app.js` when charts are drawn) and syntax colours
+(`--code-bg`, `--code-text`, `--syn-*`, which override the vendored highlight.js stylesheet).
+
+To add a theme: add an entry to `THEMES` in `web/theme.js`, add a
+`:root[data-theme="<id>"]` block in `web/index.html` (and a narrow-screen rule if it changes
+the grid layout), and add the id to `theme_registry_matches_stylesheet` in `src/web.rs`. Any
+font it uses must come from Google Fonts, which is the only font host the Content Security
+Policy allows.
+

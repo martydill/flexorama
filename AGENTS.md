@@ -100,7 +100,7 @@ flexorama
 - Plans tab lists, creates, edits, and deletes plans (title, user request, markdown) that stay tied to a conversation.
 - MCP Servers tab manages command- or WebSocket-based servers with args, env pairs, enabled flag, and connect/disconnect actions, and shows status per server.
 - Agents tab creates/updates/deletes agents (system prompt, model, temperature, max tokens, allow/deny lists). New agents default to read-only tools (`search_in_files`, `glob`); activate via the header dropdown to switch subagents and conversations.
-- UI controls include a light/dark toggle, stream toggle, and tab persistence via localStorage; the web app reads/writes the same SQLite data the CLI uses.
+- UI controls include a theme selector (Classic Dark, Classic Light, Mission Control, Editorial; see docs/USER_GUIDE.md#themes), stream toggle, and tab persistence via localStorage; the web app reads/writes the same SQLite data the CLI uses.
 
 ### ACP Mode (Agent Client Protocol)
 
