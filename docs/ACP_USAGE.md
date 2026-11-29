@@ -527,5 +527,5 @@ Planned improvements:
 ## See Also
 
 - [Agent Client Protocol Specification](https://agentclientprotocol.com/)
-- [Flexorama Documentation](../AGENTS.md)
-- [ACP Implementation Plan](./ACP_IMPLEMENTATION_PLAN.md)
+- [Flexorama documentation index](README.md)
+- [Permissions and plan mode](SECURITY.md)

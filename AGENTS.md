@@ -39,7 +39,7 @@ The Flexorama supports the following features:
 - **complete_todo**: Mark a todo item as completed using its ID
 - **list_todos**: List all todo items with their status
 
-**Read before edit**: `Edit`, `MultiEdit` and `Write` (when overwriting an existing file) are refused unless the agent has read the file in the current conversation and it has not changed since. See [docs/TOOL_IMPROVEMENTS.md](docs/TOOL_IMPROVEMENTS.md).
+**Read before edit**: `Edit`, `MultiEdit` and `Write` (when overwriting an existing file) are refused unless the agent has read the file in the current conversation and it has not changed since. See [docs/TOOLS.md](docs/TOOLS.md#read-before-edit).
 
 ### Usage Examples
 
@@ -459,7 +459,8 @@ flexorama --stream -s "You are an expert" -f context.txt "Analyze this"
 ```
 
 #### Rules
- - Any time you create a doc, it must go in the docs folder. Any time you need to read a doc, look in the docs folder.
+ - Any time you create a doc, it must go in the docs folder. Any time you need to read a doc, look in the docs folder; [docs/README.md](docs/README.md) indexes the guides.
+ - Docs are user-facing guides, not change logs. When behaviour changes, update the relevant guide instead of adding a new `*_SUMMARY.md` / `*_COMPLETE.md` file.
 
 ### Todo Management
 
