@@ -1,400 +1,236 @@
 # Flexorama User Guide
 
-This guide provides comprehensive documentation for using the Flexorama tool, a powerful terminal-based AI assistant that supports multiple interaction modes, file operations, and advanced features.
+Flexorama is a terminal (and optional web) coding agent written in Rust. This guide covers
+installing it, running it, giving it context, and using the interactive prompt.
 
-## Table of Contents
-
-1. [Installation](#installation)
-2. [Quick Start](#quick-start)
-3. [Configuration](#configuration)
-4. [Usage Modes](#usage-modes)
-5. [File Operations](#file-operations)
-6. [Interactive Commands](#interactive-commands)
-7. [Advanced Features](#advanced-features)
-8. [Troubleshooting](#troubleshooting)
+Related guides: [Providers](PROVIDERS.md) · [Tools](TOOLS.md) · [Security](SECURITY.md) ·
+[MCP](MCP.md) · [Hooks](HOOKS.md) · [ACP](ACP_USAGE.md)
 
 ## Installation
 
-### Prerequisites
-
-- Node.js (version 14 or higher)
-- npm (usually comes with Node.js)
-
-### Installation Steps
+Flexorama is a Cargo project. With a recent Rust toolchain:
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-repo/flexorama.git
+git clone https://github.com/martydill/flexorama.git
 cd flexorama
-
-# Install dependencies
-npm install
-
-# Build the project
-npm run build
-
-# Install globally (optional)
-npm install -g .
+cargo build --release          # binary at target/release/flexorama
+cargo install --path .         # or install it on your PATH
 ```
 
-## Quick Start
+During development you can run it with `cargo run -- <args>`.
 
-### Basic Usage
+## First run
 
-```bash
-# Start interactive mode
-flexorama
+On first run an interactive wizard asks for a provider, explains how to supply the API key,
+and lets you pick a default model. Re-run it at any time with `flexorama --setup`.
 
-# Send a single message
-flexorama -m "Hello, how are you?"
+API keys are read from environment variables (or `-k/--api-key`) and are **never** written to
+the config file. See [PROVIDERS.md](PROVIDERS.md) for the variable each provider uses.
 
-# Get help
-flexorama --help
-```
+## Modes
 
-## Configuration
+| Mode | Command |
+| --- | --- |
+| Interactive | `flexorama` |
+| Single message | `flexorama -m "Explain this repo"` |
+| Non-interactive (stdin) | `echo "Summarize @README.md" \| flexorama --non-interactive` |
+| Web UI | `flexorama --web [--web-port 3000]` (serves `http://127.0.0.1:<port>`; `-m` and `--non-interactive` are ignored) |
+| ACP server for editors | `flexorama --acp` (see [ACP_USAGE.md](ACP_USAGE.md)) |
+| Plan only | `flexorama --plan-mode "Add OAuth login"` (see [SECURITY.md](SECURITY.md#plan-mode)) |
 
-### Environment Variables
+## Command-line options
 
-Set these environment variables to configure the agent:
+| Option | Description |
+| --- | --- |
+| `-m, --message <TEXT>` | Send one message and exit |
+| `-n, --non-interactive` | Read the message from stdin |
+| `-f, --file <FILE>` | Add a file as context (repeatable) |
+| `-s, --system <PROMPT>` | Set the system prompt |
+| `-k, --api-key <KEY>` | API key (overrides the environment) |
+| `--provider <NAME>` | `anthropic`, `gemini`, `mistral`, `openai`, `openrouter`, `z.ai`, `ollama` |
+| `--model <MODEL>` | Model to use |
+| `--effort <LEVEL>` | Reasoning effort: `low`, `medium` (default), `high` |
+| `-c, --config <PATH>` | Use a different config file |
+| `--no-stream` | Disable streaming (shows a spinner, then the formatted response) |
+| `--yolo` | Skip all permission checks ([SECURITY.md](SECURITY.md#yolo-mode)) |
+| `--plan-mode` | Read-only planning mode |
+| `--continue` | Resume the most recent conversation |
+| `--resume <ID>` | Resume a specific conversation |
+| `--web`, `--web-port <PORT>` | Start the web UI |
+| `--acp`, `--acp-debug` | Start the ACP server (and log its JSON-RPC traffic to stderr) |
+| `--setup` | Run the setup wizard |
+| `-v, --verbose` | Show info/debug logging during startup |
 
-```bash
-export ANTHROPIC_AUTH_TOKEN="your-api-key"
-export ANTHROPIC_BASE_URL="https://api.anthropic.com/v1"
-```
+## Configuration file
 
-### Configuration File
-
-Create a configuration file at `~/.config/flexorama/config.toml`:
+The config file lives at `<config dir>/flexorama/config.toml` (`~/.config/flexorama/config.toml`
+on Linux). Flexorama creates and updates it; for example `/permissions allow` saves there.
 
 ```toml
+provider = "anthropic"
 base_url = "https://api.anthropic.com/v1"
-default_model = "glm-4.6"
+default_model = "claude-opus-5"
 max_tokens = 4096
 temperature = 0.7
+effort = "medium"
+# default_system_prompt = "You are a Rust expert"
+
+[bash_security]          # see SECURITY.md
+[mcp.servers.example]    # see MCP.md
 ```
 
-⚠️ **IMPORTANT**: API keys are **never** stored in configuration files for security reasons. Use environment variables or command line flags.
+Other per-user data lives in `~/.flexorama/`:
 
-### Command Line Options
+| Path | Contents |
+| --- | --- |
+| `~/.flexorama/<project-slug>.db` | SQLite conversation history and plans, one per working directory |
+| `~/.flexorama/AGENTS.md` | Global instructions loaded into every conversation |
+| `~/.flexorama/agents/` | Subagent definitions |
+| `~/.flexorama/skills/` | Skills (`SKILL.md` files) |
+| `~/.flexorama/commands/` | Custom slash commands (override with `FLEXORAMA_COMMANDS_DIR`) |
+| `~/.flexorama/hooks.json` | Global hooks ([HOOKS.md](HOOKS.md)) |
 
-| Option | Short | Description |
-|--------|-------|-------------|
-| `--message` | `-m` | Single message mode |
-| `--file` | `-f` | Include file as context |
-| `--api-key` | `-k` | API key override |
-| `--base-url` | `-b` | Base URL override |
-| `--model` | | Model selection |
-| `--max-tokens` | | Maximum tokens |
-| `--temperature` | | Temperature setting |
-| `--non-interactive` | | Read from stdin |
-| `--help` | `-h` | Show help |
-| `--version` | `-v` | Show version |
+## Giving the agent context
 
-## Usage Modes
+### AGENTS.md
 
-### 1. Interactive Mode
+`~/.flexorama/AGENTS.md` and `./AGENTS.md` are added to every new conversation when they exist.
+`/clear` keeps them.
 
-Start a conversation with the Flexorama:
+### Files on the command line
 
 ```bash
-flexorama
+flexorama -f Cargo.toml -f src/main.rs "Explain this project"
 ```
 
-Features:
-- Maintains conversation history
-- Supports slash commands
-- Real-time response
+### `@file` references
 
-### 2. Single Message Mode
-
-Send one message and get a response:
+Write `@path` anywhere in a message to attach that file. The reference is removed from the text
+before it is sent.
 
 ```bash
-flexorama -m "Explain quantum computing"
-```
-
-### 3. Non-Interactive Mode
-
-Read from stdin for scripting:
-
-```bash
-echo "Help me understand this code" | flexorama --non-interactive
-```
-
-### 4. Context-Aware Mode
-
-Include files as context:
-
-```bash
-# Using command line flags
-flexorama -f config.toml -f package.json "Explain this project"
-
-# Using @file syntax
 flexorama "What does @Cargo.toml contain?"
-```
-
-## File Operations
-
-### Including Files
-
-The agent supports multiple ways to include files:
-
-#### Method 1: Command Line Flags
-
-```bash
-flexorama -f file1.txt -f file2.rs "Analyze these files"
-```
-
-#### Method 2: @file Syntax (Recommended)
-
-```bash
-# Single file
-flexorama "What does @config.json contain?"
-
-# Multiple files
 flexorama "Compare @src/main.rs and @src/lib.rs"
-
-# File with specific question
-flexorama "Explain the authentication logic in @auth.js"
-
-# Multiple files without question
-flexorama "@package.json @README.md"
 ```
 
-#### Method 3: Auto-inclusion
+- A reference is `@` followed by everything up to the next whitespace or `@`, so
+  `@file.txt.` includes the trailing dot. Paths may be relative, absolute, or start with `~`.
+- Missing files print `✗ Failed to add context file ...`; the remaining files are still added.
+- **Context-only messages make no API call.** A message that is nothing but `@file`
+  references (and whitespace) just loads the files, which lets you build up context before
+  asking a question:
 
-`AGENTS.md` is automatically included if it exists in the current directory.
+  ```
+  > @src/main.rs @src/lib.rs
+  ✓ Added context file: src/main.rs
+  ✓ Added context file: src/lib.rs
+  > How do these fit together?
+  ```
 
-### File Path Handling
+- Press `Tab` to autocomplete paths after `@`.
 
-- **Absolute paths**: `/home/user/document.txt`
-- **Relative paths**: `./src/main.rs` or `src/main.rs`
-- **Home directory**: `~/config/settings.toml`
-- **Wildcards**: Not currently supported
+### Images
 
-### Supported File Types
+PNG, JPEG, GIF and WebP files (up to 20 MB) are sent as images rather than text, with either
+syntax: `flexorama "What's in this screenshot? @shot.png"` or `-f diagram.jpg`. The model
+must support image input. In the web UI you can paste images into the message box.
 
-The agent can read any text-based file:
-- Source code (.js, .py, .rs, .java, etc.)
-- Configuration files (.json, .toml, .yaml, .xml)
-- Documentation (.md, .txt, .rst)
-- Web files (.html, .css, .scss)
+### System prompts
 
-## Interactive Commands
-
-When in interactive mode, use these slash commands:
-
-### Help and Information
+`-s/--system` (or `default_system_prompt` in the config) sets the system prompt for the whole
+conversation:
 
 ```bash
-/help          # Show all available commands
-/stats         # Show token usage statistics
-/usage         # Alias for /stats
-/context       # Show current conversation context
+flexorama -s "Act as a strict code reviewer" -f src/auth.rs "Review this file"
 ```
 
-### Control Commands
+## Interactive mode
+
+### Slash commands
+
+| Command | Purpose |
+| --- | --- |
+| `/help` | List commands |
+| `/stats`, `/usage`, `/reset-stats` | Show or reset token usage |
+| `/context` | Show the system prompt and every message, tool call and tool result in context |
+| `/clear` | Start a fresh conversation (AGENTS.md files are re-added) |
+| `/provider` | Show the active provider, model and base URL |
+| `/model [list\|pick\|filter] [term]` | Show, list, pick or set the model |
+| `/effort low\|medium\|high` | Set reasoning effort |
+| `/search <query>` | Full-text search of past conversations |
+| `/resume` | Pick a previous conversation to continue |
+| `/export` | Export the conversation to Markdown and open it in your editor |
+| `/plan on\|off`, `/plan run <id>` | Toggle plan mode, or execute a saved plan |
+| `/permissions ...`, `/file-permissions ...` | Manage command and file permissions ([SECURITY.md](SECURITY.md)) |
+| `/mcp ...` | Manage MCP servers ([MCP.md](MCP.md)) |
+| `/hooks ...` | Inspect and trust hooks ([HOOKS.md](HOOKS.md)) |
+| `/agent ...` | Manage and switch subagents |
+| `/skill ...` | Manage skills |
+| `/exit`, `/quit` | Exit |
+
+Each command group has its own help, e.g. `/mcp help`, `/permissions help`.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` | Previous / next history entry (duplicates and empty lines are not stored) |
+| `Tab` | Complete file paths and commands |
+| `Ctrl+R` | Reverse incremental history search |
+| `ESC` | Cancel the running request |
+| `Ctrl+C` | Exit immediately |
+
+**Reverse search.** `Ctrl+R` shows `(reverse-i-search)`; type to find the most recent entry
+containing the text (case-insensitive). `Ctrl+R` again or `↓` moves to the next match, `↑` to
+the previous one, `Enter` accepts, `ESC` restores your original input. `(failed)` means no
+match.
+
+**Cancelling.** `ESC` while the agent is working stops the API call, the stream, or the tool
+loop and prints `🛑 Cancelled conversation`. Earlier messages, loaded context and settings are
+kept, so you can carry on. Direct `!` shell commands cannot be cancelled this way.
+
+### Shell commands with `!`
+
+`!<command>` runs a command in your shell (`bash -c`, or `cmd /C` on Windows) and prints its
+output, e.g. `!git status`. These run **without** any permission check, because you typed them;
+they are not added to the conversation. Commands the *agent* runs go through the permission
+system instead.
+
+### Streaming
+
+Responses stream by default in every mode. With `--no-stream` you get a spinner and then the
+whole response with syntax highlighting.
+
+### Subagents, skills and custom commands
+
+- **Subagents** (`/agent create <name> <prompt>`, `/agent use <name>`, `/agent exit`) are named
+  configurations with their own system prompt, model and tool allow/deny lists.
+- **Skills** are `SKILL.md` files under `~/.flexorama/skills/` that the model can load with the
+  `use_skill` tool; manage them with `/skill list|create|update|delete|deactivate`.
+- **Custom slash commands** are Markdown files in `~/.flexorama/commands/`; `name.md` becomes
+  `/name`. Optional frontmatter sets `description`, `argument-hint`, `allowed-tools` and `model`,
+  and `$ARGUMENTS` (or `$1`, `$2`, ...) in the body is replaced with what you type after the
+  command.
+
+## Web UI
+
+`flexorama --web` serves a browser UI over the same SQLite data as the CLI, with tabs for
+chats (streaming toggle, agent switcher, context viewer), plans, MCP servers, agents, skills and
+usage stats.
+
+## Logging and troubleshooting
+
+Startup is quiet by default (warnings and errors only). Use `-v/--verbose`, or set `RUST_LOG`
+(`error`, `warn`, `info`, `debug`, `trace`), for more detail:
 
 ```bash
-/reset-stats   # Reset token usage statistics
-/exit          # Exit the program
-/quit          # Alias for /exit
+RUST_LOG=debug flexorama -m "test"
 ```
 
-## Advanced Features
-
-### Tool Support
-
-The agent can execute various tools for file operations:
-
-#### Available Tools
-
-1. **read_file**: Read file contents
-2. **write_file**: Write content to files
-3. **edit_file**: Replace specific text in files
-4. **list_directory**: List directory contents
-5. **create_directory**: Create directories
-6. **delete_file**: Delete files or directories
-
-#### Tool Usage Examples
-
-```bash
-# Ask the agent to perform file operations
-flexorama "Read the contents of @src/config.js and create a backup"
-
-# Multi-step operations
-flexorama "List all .rs files in src/ directory, then read main.rs"
-```
-
-### Context Management
-
-The agent maintains conversation history and can:
-
-- Reference previous messages
-- Remember file contents from earlier in the conversation
-- Build upon previous responses
-
-### Error Handling
-
-The agent provides clear error messages for:
-
-- **Authentication failures**: Invalid API keys
-- **Network issues**: Connection problems
-- **File errors**: Missing files, permission issues
-- **Tool failures**: Invalid operations
-- **Syntax errors**: Invalid @file references
-
-## Troubleshooting
-
-### Common Issues
-
-#### 1. Authentication Error
-
-**Problem**: `API authentication failed`
-
-**Solution**:
-```bash
-# Check environment variable
-echo $ANTHROPIC_AUTH_TOKEN
-
-# Or set it temporarily
-export ANTHROPIC_AUTH_TOKEN="your-api-key"
-
-# Or use command line
-flexorama -k "your-api-key" -m "test"
-```
-
-#### 2. File Not Found
-
-**Problem**: `File not found: @nonexistent.txt`
-
-**Solution**:
-- Check file path spelling
-- Use absolute or relative paths correctly
-- Verify file exists and is readable
-
-#### 3. Permission Denied
-
-**Problem**: `Permission denied` when reading files
-
-**Solution**:
-- Check file permissions
-- Use sudo if necessary (not recommended)
-- Move file to accessible location
-
-#### 4. Network Issues
-
-**Problem**: `Connection timeout` or `Network error`
-
-**Solution**:
-- Check internet connection
-- Verify API endpoint is accessible
-- Try using a different base URL if behind firewall
-
-### Debug Mode
-
-Enable debug output for troubleshooting:
-
-```bash
-DEBUG=1 flexorama -m "test message"
-```
-
-### Getting Help
-
-If you encounter issues:
-
-1. Check this guide first
-2. Run `flexorama --help` for command options
-3. Use `/help` in interactive mode
-4. Check the GitHub issues page
-5. Create a new issue with details about your problem
-
-## Tips and Best Practices
-
-### Efficient Usage
-
-1. **Use @file syntax** for cleaner commands
-2. **Group related files** in single requests
-3. **Use specific questions** with file references
-4. **Leverage interactive mode** for complex tasks
-
-### Performance Optimization
-
-1. **Include only necessary files** to reduce token usage
-2. **Use /reset-stats** to monitor token consumption
-3. **Break large files** into smaller chunks if needed
-4. **Use non-interactive mode** for automation scripts
-
-### Security Considerations
-
-1. **API Key Security**:
-   - **Never store API keys** in configuration files
-   - **Use environment variables** for API keys (recommended)
-   - **Use command line flags** for temporary API keys
-   - **API keys are automatically excluded** from config files
-   - **Never commit API keys** to version control
-
-2. **File Safety**:
-   - Be careful with file paths to avoid exposing sensitive data
-   - Review auto-included files before sharing conversations
-   - Use .env files for local development (add to .gitignore)
-
-3. **Secure API Key Usage Examples**:
-
-```bash
-# ✅ RECOMMENDED: Environment variable
-export ANTHROPIC_AUTH_TOKEN="your-api-key"
-flexorama -m "Hello"
-
-# ✅ SECURE: Command line flag
-flexorama -k "your-api-key" -m "Hello"
-
-# ✅ DEVELOPMENT: .env file (add to .gitignore)
-echo 'ANTHROPIC_AUTH_TOKEN="your-api-key"' > .env
-source .env && flexorama -m "Hello"
-```
-
-4. ❌ **NEVER DO**:
-```toml
-# ❌ NEVER store API key in config.toml
-api_key = "sk-ant-api03-..."  # SECURITY RISK!
-```
-
-## Examples
-
-### Code Analysis
-
-```bash
-# Analyze a Rust project
-flexorama "@Cargo.toml @src/main.rs @src/lib.rs Explain this project structure"
-
-# Review Python code
-flexorama "Find potential bugs in @app.py and suggest improvements"
-```
-
-### Documentation Generation
-
-```bash
-# Generate README
-flexorama "@src/index.js @package.json Create a README for this project"
-
-# Document API endpoints
-flexorama "@api/routes.js @api/models.js Document all API endpoints"
-```
-
-### Configuration Management
-
-```bash
-# Compare configurations
-flexorama "Compare @dev.config.json and @prod.config.json"
-
-# Generate config template
-flexorama "@config.example.json Create a template configuration file"
-```
-
-## Conclusion
-
-The Flexorama is a powerful tool that can significantly enhance your development workflow. By mastering its features and following best practices, you can leverage AI assistance for code analysis, documentation, configuration management, and much more.
-
-For the most up-to-date information, check the project documentation and GitHub repository.
+| Problem | Check |
+| --- | --- |
+| Authentication error | The provider's key variable is set (`/provider` shows what is active), or pass `-k` |
+| `Failed to add context file` | The path, relative to the current directory |
+| Network errors or timeouts | `base_url` / `*_BASE_URL`; transient failures are retried automatically |
+| A command keeps asking for permission | Allowlist it, or a wildcard of it, with `/permissions allow` ([SECURITY.md](SECURITY.md)) |
+| MCP tools missing | `/mcp list` and [MCP.md](MCP.md#troubleshooting) |

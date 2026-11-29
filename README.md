@@ -96,6 +96,10 @@ flexorama -k your-api-key -m "your message"
 ```cargo run -- --web --provider <provider>```
 
 
+## Documentation
+
+See [docs/README.md](docs/README.md) for the user guide, provider setup, tools, permissions, MCP, hooks and ACP.
+
 ## License
 
 This project is licensed under the MIT License.
