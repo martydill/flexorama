@@ -31,6 +31,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
+#[path = "web_trace.rs"]
+mod trace_routes;
+
 #[derive(Clone)]
 pub struct WebState {
     pub agent: Arc<Mutex<Agent>>,
@@ -55,6 +58,8 @@ struct ConversationListItem {
     request_count: i32,
     last_message: Option<String>,
     message_count: usize,
+    /// Set when this conversation was forked from another one (time travel).
+    forked_from: Option<crate::trace::Lineage>,
 }
 
 #[derive(Serialize, Clone)]
@@ -705,6 +710,15 @@ pub async fn launch_web_ui(state: WebState, port: u16) -> Result<()> {
         )
         .route("/api/permissions/respond", post(resolve_permission_request))
         .route("/api/plan-mode", post(set_plan_mode))
+        .route("/api/trace/steps/{id}/fork", post(trace_routes::fork_step))
+        .route(
+            "/api/trace/steps/{id}/restore-files",
+            post(trace_routes::restore_files),
+        )
+        .route(
+            "/api/conversations/{id}/replay/stream",
+            post(trace_routes::replay_conversation_stream),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_middleware,
@@ -719,6 +733,15 @@ pub async fn launch_web_ui(state: WebState, port: u16) -> Result<()> {
         .route("/api/conversations", get(list_conversations))
         .route("/api/conversations/search", get(search_conversations))
         .route("/api/conversations/{id}", get(get_conversation))
+        .route(
+            "/api/conversations/{id}/trace",
+            get(trace_routes::get_conversation_trace),
+        )
+        .route("/api/trace/steps/{id}", get(trace_routes::get_trace_step))
+        .route(
+            "/api/trace/steps/{id}/restore-plan",
+            get(trace_routes::get_restore_plan),
+        )
         .route("/api/models", get(get_models))
         .route("/api/plans", get(list_plans))
         .route("/api/plans/{id}", get(get_plan))
@@ -990,6 +1013,7 @@ async fn build_conversation_list_items(
             request_count: conversation.request_count,
             last_message,
             message_count: messages.len(),
+            forked_from: db.conversation_lineage(&conversation.id).await.unwrap_or(None),
         };
         items.push(item);
     }
@@ -1040,10 +1064,33 @@ async fn get_conversation(
 
             let mut meta = conversation_to_meta(&conversation);
 
+            // The recorded head is the exact message list; prefer it over the
+            // reconstruction from flattened rows when no live agent has it.
+            let head = if use_snapshot {
+                None
+            } else {
+                db.trace_get_head(&id).await.unwrap_or(None)
+            };
+
             let messages: Vec<MessageDto> = if use_snapshot {
                 meta.system_prompt = snapshot.system_prompt.clone();
                 meta.model = snapshot.model.clone();
                 snapshot_messages_to_dto(&snapshot)
+            } else if let Some(head) = head {
+                meta.system_prompt = head.system_prompt.clone();
+                snapshot_messages_to_dto(&ConversationSnapshot {
+                    id: Some(conversation.id.clone()),
+                    system_prompt: head.system_prompt,
+                    model: conversation.model.clone(),
+                    messages: head
+                        .messages
+                        .into_iter()
+                        .map(|m| crate::agent::SnapshotMessage {
+                            role: m.role,
+                            content: m.content,
+                        })
+                        .collect(),
+                })
             } else {
                 let raw_messages = match db.get_conversation_messages(&id).await {
                     Ok(messages) => messages,
@@ -1261,10 +1308,33 @@ async fn stream_message_to_conversation(
     Path(id): Path<String>,
     Json(payload): Json<MessageRequest>,
 ) -> impl IntoResponse {
+    stream_agent_run(
+        state,
+        id,
+        StreamAction::Message {
+            message: payload.message,
+            images: payload.images,
+        },
+    )
+}
+
+/// What a streamed agent run does once the conversation's agent is loaded.
+enum StreamAction {
+    /// Send a new user message.
+    Message {
+        message: String,
+        images: Option<Vec<ImageData>>,
+    },
+    /// Continue from the conversation's current head (time-travel replay).
+    Replay,
+}
+
+/// Run the conversation's agent in the background and stream its events as
+/// NDJSON (`text`, `tool_call`, `tool_result`, `permission_request`, `final`,
+/// `error`).
+fn stream_agent_run(state: WebState, id: String, action: StreamAction) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
     let cancellation_flag = Arc::new(AtomicBool::new(false));
-    let message = payload.message.clone();
-    let images = payload.images.clone();
     let permission_hub = state.permission_hub.clone();
     let conversation_id = id.clone();
     let state_clone = state.clone();
@@ -1298,13 +1368,6 @@ async fn stream_message_to_conversation(
 
         let mut agent = agent_arc.lock().await;
 
-        // Add images to conversation if provided
-        if let Some(images) = images {
-            for image in images {
-                agent.add_image(image.media_type, image.data, None);
-            }
-        }
-
         let on_stream = {
             let sender = tx.clone();
             Arc::new(move |delta: String| {
@@ -1325,41 +1388,8 @@ async fn stream_message_to_conversation(
         );
         agent.set_permission_handler(Some(permission_handler)).await;
 
-        let mut resolved_message = message.clone();
-        match custom_commands::render_custom_command_input(&message).await {
-            Ok(Some(rendered)) => {
-                if let Some(model) = rendered.command.model {
-                    if let Err(e) = agent.set_model(model).await {
-                        send_json(
-                            &stream_sender,
-                            serde_json::json!({
-                                "type": "error",
-                                "error": format!("Failed to set command model: {}", e)
-                            }),
-                        );
-                        return;
-                    }
-                }
-                resolved_message = rendered.message;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                send_json(
-                    &stream_sender,
-                    serde_json::json!({
-                        "type": "error",
-                        "error": e.to_string()
-                    }),
-                );
-                return;
-            }
-        }
-
-        let result = agent
-            .process_message_with_stream(
-                &resolved_message,
-                Some(on_stream),
-                Some(Arc::new(move |evt: StreamToolEvent| {
+        let on_tool_event: Option<Arc<dyn Fn(StreamToolEvent) + Send + Sync + 'static>> =
+            Some(Arc::new(move |evt: StreamToolEvent| {
                     send_json(
                         &tool_sender,
                         serde_json::json!({
@@ -1371,10 +1401,62 @@ async fn stream_message_to_conversation(
                             "is_error": evt.is_error,
                         }),
                     );
-                })),
-                cancellation_flag.clone(),
-            )
-            .await;
+                }));
+
+        let result = match action {
+            StreamAction::Message { message, images } => {
+                // Add images to conversation if provided
+                if let Some(images) = images {
+                    for image in images {
+                        agent.add_image(image.media_type, image.data, None);
+                    }
+                }
+
+                let mut resolved_message = message.clone();
+                match custom_commands::render_custom_command_input(&message).await {
+                    Ok(Some(rendered)) => {
+                        if let Some(model) = rendered.command.model {
+                            if let Err(e) = agent.set_model(model).await {
+                                send_json(
+                                    &stream_sender,
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "error": format!("Failed to set command model: {}", e)
+                                    }),
+                                );
+                                return;
+                            }
+                        }
+                        resolved_message = rendered.message;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        send_json(
+                            &stream_sender,
+                            serde_json::json!({
+                                "type": "error",
+                                "error": e.to_string()
+                            }),
+                        );
+                        return;
+                    }
+                }
+
+                agent
+                    .process_message_with_stream(
+                        &resolved_message,
+                        Some(on_stream),
+                        on_tool_event,
+                        cancellation_flag.clone(),
+                    )
+                    .await
+            }
+            StreamAction::Replay => {
+                agent
+                    .continue_conversation(Some(on_stream), on_tool_event, cancellation_flag.clone())
+                    .await
+            }
+        };
 
         match result {
             Ok(final_response) => send_json(

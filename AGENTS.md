@@ -18,6 +18,7 @@ The Flexorama supports the following features:
 10. **System Prompts**: Set custom system prompts to control AI behavior and personality
 11. **Streaming Support**: Real-time response streaming for immediate feedback
 12. **Conversation Cancellation**: Press ESC to cancel ongoing AI conversations
+13. **Time Travel**: Every model request is recorded; `/timeline`, `/rewind` and `/replay` (and the web UI's ⏱ Timeline) let you inspect any step, edit it, fork, replay and restore files. See [docs/TIME_TRAVEL.md](docs/TIME_TRAVEL.md)
 
 ### Available Tools
 
@@ -100,6 +101,7 @@ flexorama
 - Plans tab lists, creates, edits, and deletes plans (title, user request, markdown) that stay tied to a conversation.
 - MCP Servers tab manages command- or WebSocket-based servers with args, env pairs, enabled flag, and connect/disconnect actions, and shows status per server.
 - Agents tab creates/updates/deletes agents (system prompt, model, temperature, max tokens, allow/deny lists). New agents default to read-only tools (`search_in_files`, `glob`); activate via the header dropdown to switch subagents and conversations.
+- ⏱ Timeline (chat header) opens time travel: a scrubber over every recorded model request, the exact request/response for each, file diffs, and Fork / Fork & Replay with edits, model override and file restore.
 - UI controls include a light/dark toggle, stream toggle, and tab persistence via localStorage; the web app reads/writes the same SQLite data the CLI uses.
 
 ### ACP Mode (Agent Client Protocol)
@@ -368,6 +370,9 @@ In interactive mode, you can use these commands:
 - `/usage` - Show token usage statistics (alias for /stats)
 - `/context` - Show current conversation context (including system prompt)
 - `/clear` - Clear all conversation context (keeps AGENTS.md if it exists)
+- `/timeline [step]` - List recorded model requests, or show one in detail
+- `/rewind <step> [--files] [--force] [--response] [--retype] [--model m]` - Fork the conversation at a step
+- `/replay` - Continue the conversation from where it stands without a new message
 - `/reset-stats` - Reset token usage statistics
 - `/exit` or `/quit` - Exit the program
 

@@ -325,8 +325,11 @@ function renderConversationList() {
     const isStreaming = conversationStreams.has(String(conv.id)) && conversationStreams.get(String(conv.id)).isStreaming;
     item.className = "list-item" + (isActive ? " active" : "");
     const streamingIndicator = isStreaming ? '<span style="color: var(--accent); margin-left: 6px;" title="Streaming">●</span>' : '';
+    const forkIndicator = conv.forked_from
+      ? `<span style="color: var(--fork); margin-right: 4px;" title="Fork of ${escapeHtml(String(conv.forked_from.parent_conversation_id).slice(0, 8))} at step #${escapeHtml(String(conv.forked_from.forked_from_step))}">⑂</span>`
+      : "";
     item.innerHTML = `
-      <div style="font-weight:600;">${escapeHtml(conv.last_message ? conv.last_message.slice(0, 50) : "new chat")}${streamingIndicator}</div>
+      <div style="font-weight:600;">${forkIndicator}${escapeHtml(conv.last_message ? conv.last_message.slice(0, 50) : "new chat")}${streamingIndicator}</div>
       <small>${escapeHtml(new Date(conv.updated_at).toLocaleString())} • ${escapeHtml(conv.model)}</small>
     `;
     item.addEventListener("click", () => selectConversation(conv.id));
@@ -1157,6 +1160,7 @@ async function selectConversation(id) {
   const meta = detail.conversation;
   setStatus(`${detail.messages.length} messages`);
   renderMessages(detail.messages);
+  updateForkBanner(id);
   const select = document.getElementById("agent-selector");
   if (select) {
     select.value = meta.subagent || "";
@@ -1238,7 +1242,7 @@ async function sendMessageOnce(text, images = null) {
   }
 }
 
-async function sendMessageStreaming(text, images = null) {
+async function sendMessageStreaming(text, images = null, options = {}) {
   // Capture the conversation ID at the start - use this throughout the function
   const conversationId = state.activeConversationId;
   const convIdStr = String(conversationId);
@@ -1305,10 +1309,11 @@ async function sendMessageStreaming(text, images = null) {
       }));
     }
 
-    const res = await fetch(`/api/conversations/${conversationId}/message/stream`, {
+    const streamUrl = options.url || `/api/conversations/${conversationId}/message/stream`;
+    const res = await fetch(streamUrl, {
       method: "POST",
       headers: headers,
-      body: JSON.stringify(requestBody),
+      body: JSON.stringify(options.body || requestBody),
       signal: streamState.abortController.signal,
     });
 
@@ -2820,6 +2825,7 @@ function bindEvents() {
     }
   });
   document.getElementById("show-context").addEventListener("click", showContextModal);
+  bindTimelineEvents();
   document.getElementById("close-context").addEventListener("click", closeContextModal);
   document.getElementById("context-modal").addEventListener("click", (e) => {
     if (e.target.id === "context-modal") closeContextModal();
@@ -3388,4 +3394,794 @@ async function showContextModal() {
 
 function closeContextModal() {
   document.getElementById("context-modal").classList.remove("open");
+}
+
+// ---------------------------------------------------------------------------
+// Time travel: scrub through every recorded model request, see exactly what
+// the model saw, edit any message or the response, fork and replay.
+// ---------------------------------------------------------------------------
+
+const timeline = {
+  conversationId: null,
+  overview: null,
+  index: 0,
+  detail: null,
+  detailCache: new Map(),
+  tab: "request",
+  edits: new Map(), // "m:b" -> { message_index, block_index, text|content|input(string), remove }
+  editing: new Set(), // "m:b" of blocks with an open editor
+  systemPromptEdit: null,
+  restorePlan: null,
+  busy: false,
+  loadToken: 0,
+};
+
+function ttEl(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of [].concat(children)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function ttShortId(id) {
+  return String(id || "").slice(0, 8);
+}
+
+function ttTokens(n) {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n || 0);
+}
+
+function ttCurrentStep() {
+  return timeline.overview?.steps?.[timeline.index] || null;
+}
+
+function ttStepKind(step) {
+  if (step.error) return "error";
+  if (step.tool_calls.length) return "tools";
+  return "reply";
+}
+
+function ttStepSummary(step) {
+  if (step.error) return `Error: ${step.error}`;
+  if (step.tool_calls.length) return `→ ${step.tool_calls.map((c) => c.name).join(", ")}`;
+  if (step.response_preview) return `“${step.response_preview}”`;
+  return step.has_response ? "(empty reply)" : "(no response recorded)";
+}
+
+async function updateForkBanner(conversationId) {
+  const banner = document.getElementById("fork-banner");
+  if (!banner) return;
+  banner.classList.remove("visible");
+  banner.textContent = "";
+  try {
+    const overview = await api(`/api/conversations/${conversationId}/trace`);
+    if (String(state.activeConversationId) !== String(conversationId)) return;
+    if (overview.lineage) {
+      banner.textContent = `⑂ Fork of ${ttShortId(overview.lineage.parent_conversation_id)} at step #${overview.lineage.forked_from_step}`;
+      banner.dataset.parent = overview.lineage.parent_conversation_id;
+      banner.dataset.stepId = overview.lineage.forked_from_step_id || "";
+      banner.classList.add("visible");
+    }
+  } catch (err) {
+    // The banner is a convenience; the chat works without it.
+  }
+}
+
+async function openTimeline(conversationId = state.activeConversationId, focusStepId = null) {
+  if (!conversationId) return;
+  timeline.conversationId = String(conversationId);
+  timeline.detailCache.clear();
+  timeline.detail = null;
+  document.getElementById("timeline-modal").classList.add("open");
+  await refreshTimeline({ focusStepId });
+}
+
+function closeTimeline() {
+  if (timeline.edits.size && !confirm("Discard your unsaved edits?")) return;
+  ttResetEdits();
+  document.getElementById("timeline-modal").classList.remove("open");
+}
+
+function ttResetEdits() {
+  timeline.edits.clear();
+  timeline.editing.clear();
+  timeline.systemPromptEdit = null;
+}
+
+async function refreshTimeline({ focusStepId = null } = {}) {
+  const pane = document.getElementById("timeline-pane");
+  pane.replaceChildren(ttEl("div", { class: "timeline-empty", text: "Loading timeline…" }));
+  let overview;
+  try {
+    overview = await api(`/api/conversations/${timeline.conversationId}/trace`);
+  } catch (err) {
+    pane.replaceChildren(ttEl("div", { class: "tt-note danger", text: `Failed to load timeline: ${err.message}` }));
+    return;
+  }
+  timeline.overview = overview;
+  renderTimelineMeta();
+
+  const steps = overview.steps;
+  const hasSteps = steps.length > 0;
+  document.getElementById("timeline-scrubber").hidden = !hasSteps;
+  document.getElementById("timeline-footer").hidden = !hasSteps;
+  document.getElementById("timeline-tabs").hidden = !hasSteps;
+  if (!hasSteps) {
+    document.getElementById("timeline-steps").replaceChildren();
+    const children = [
+      ttEl("div", { style: "font-size:32px", text: "⏱" }),
+      ttEl("div", { style: "font-weight:600", text: "No steps recorded yet" }),
+      ttEl("div", {
+        text: "Every request Flexorama sends to the model is recorded as a step. Send a message and come back to scrub through it.",
+      }),
+    ];
+    if (overview.lineage) {
+      children.push(
+        ttEl("button", {
+          class: "secondary",
+          text: `Open the original at step #${overview.lineage.forked_from_step}`,
+          onclick: () => openTimeline(overview.lineage.parent_conversation_id, overview.lineage.forked_from_step_id),
+        }),
+      );
+    }
+    pane.replaceChildren(ttEl("div", { class: "timeline-empty" }, children));
+    return;
+  }
+
+  let index = steps.length - 1;
+  if (focusStepId) {
+    const found = steps.findIndex((s) => s.id === focusStepId);
+    if (found >= 0) index = found;
+  }
+  const range = document.getElementById("timeline-range");
+  range.max = String(steps.length - 1);
+  renderTimelineModelOptions();
+  await selectTimelineStep(index, { force: true });
+}
+
+function renderTimelineMeta() {
+  const meta = document.getElementById("timeline-meta");
+  const o = timeline.overview;
+  const parts = [ttEl("span", { text: `Conversation ${ttShortId(o.conversation_id)}` })];
+  parts.push(ttEl("span", { text: `· ${o.steps.length} step${o.steps.length === 1 ? "" : "s"}` }));
+  if (o.steps.length) {
+    parts.push(ttEl("span", { text: `· ${ttTokens(o.total_input_tokens)} in / ${ttTokens(o.total_output_tokens)} out tokens` }));
+  }
+  if (o.lineage) {
+    parts.push(
+      ttEl("button", {
+        class: "timeline-link",
+        text: `⑂ forked from ${ttShortId(o.lineage.parent_conversation_id)} at step #${o.lineage.forked_from_step}`,
+        onclick: () => openTimeline(o.lineage.parent_conversation_id, o.lineage.forked_from_step_id),
+      }),
+    );
+  }
+  if (o.forks.length) {
+    parts.push(ttEl("span", { class: "tt-badge fork", text: `${o.forks.length} fork${o.forks.length === 1 ? "" : "s"}` }));
+  }
+  meta.replaceChildren(...parts);
+}
+
+function renderTimelineModelOptions() {
+  const select = document.getElementById("timeline-model");
+  const models = new Set(state.models || []);
+  for (const step of timeline.overview.steps) models.add(step.model);
+  select.replaceChildren(...[...models].map((m) => ttEl("option", { value: m, text: m })));
+}
+
+async function selectTimelineStep(index, { force = false } = {}) {
+  const steps = timeline.overview?.steps || [];
+  if (!steps.length) return;
+  index = Math.max(0, Math.min(steps.length - 1, index));
+  if (!force && index === timeline.index && timeline.detail) return;
+  if (!force && timeline.edits.size && index !== timeline.index) {
+    if (!confirm("You have edits on this step. Discard them and move?")) {
+      document.getElementById("timeline-range").value = String(timeline.index);
+      return;
+    }
+  }
+  if (index !== timeline.index || force) ttResetEdits();
+  timeline.index = index;
+  timeline.restorePlan = null;
+  const step = steps[index];
+
+  document.getElementById("timeline-range").value = String(index);
+  document.getElementById("timeline-position").textContent =
+    `Step #${step.step_index} · ${index + 1}/${steps.length} · turn ${step.turn_number}`;
+  document.getElementById("timeline-model").value = step.model;
+  document.querySelector('input[name="tt-mode"][value="request"]').checked = true;
+  document.getElementById("timeline-restore").checked = false;
+  document.getElementById("timeline-force").checked = false;
+  renderTimelineTicks();
+  renderTimelineSteps();
+
+  const token = ++timeline.loadToken;
+  let detail = timeline.detailCache.get(step.id);
+  if (!detail) {
+    document.getElementById("timeline-pane").replaceChildren(ttEl("div", { class: "timeline-empty", text: "Loading step…" }));
+    try {
+      detail = await api(`/api/trace/steps/${step.id}`);
+    } catch (err) {
+      if (token === timeline.loadToken) {
+        document.getElementById("timeline-pane").replaceChildren(
+          ttEl("div", { class: "tt-note danger", text: `Failed to load step: ${err.message}` }),
+        );
+      }
+      return;
+    }
+    timeline.detailCache.set(step.id, detail);
+  }
+  if (token !== timeline.loadToken) return;
+  timeline.detail = detail;
+  renderTimelinePane();
+  updateTimelineFooter();
+  loadRestorePlan(step.id, token);
+}
+
+function renderTimelineTicks() {
+  const ticks = document.getElementById("timeline-ticks");
+  const steps = timeline.overview.steps;
+  ticks.replaceChildren(
+    ...steps.map((step, i) => {
+      const classes = ["timeline-tick", ttStepKind(step)];
+      if (step.files_changed) classes.push("files");
+      if (step.forks.length) classes.push("fork");
+      if (i > 0 && steps[i - 1].turn_id !== step.turn_id) classes.push("turn-start");
+      if (i === timeline.index) classes.push("active");
+      return ttEl("div", {
+        class: classes.join(" "),
+        title: `#${step.step_index} ${ttStepSummary(step)}`,
+        onclick: () => selectTimelineStep(i),
+      });
+    }),
+  );
+}
+
+function renderTimelineSteps() {
+  const container = document.getElementById("timeline-steps");
+  const steps = timeline.overview.steps;
+  const nodes = [];
+  let lastTurn = null;
+  steps.forEach((step, i) => {
+    if (step.turn_id !== lastTurn) {
+      lastTurn = step.turn_id;
+      nodes.push(
+        ttEl("div", { class: "timeline-turn" }, [
+          `Turn ${step.turn_number}`,
+          ttEl("span", { class: "timeline-turn-preview", text: step.user_preview || "(continued)", title: step.user_preview || "" }),
+        ]),
+      );
+    }
+    const badges = [];
+    if (step.files_changed) badges.push(ttEl("span", { class: "tt-badge files", text: `✎ ${step.files_changed}` }));
+    if (step.untracked_side_effects) badges.push(ttEl("span", { class: "tt-badge warn", text: "⚠ shell", title: "Ran shell or MCP tools; their side effects are not recorded" }));
+    if (step.forks.length) badges.push(ttEl("span", { class: "tt-badge fork", text: `⑂ ${step.forks.length}` }));
+    if (step.error) badges.push(ttEl("span", { class: "tt-badge danger", text: "error" }));
+    badges.push(ttEl("span", { class: "tt-badge", text: `${ttTokens(step.input_tokens)}→${ttTokens(step.output_tokens)}` }));
+    const item = ttEl(
+      "div",
+      {
+        class: `timeline-step${i === timeline.index ? " active" : ""}`,
+        onclick: () => selectTimelineStep(i),
+        role: "button",
+        tabindex: "0",
+      },
+      [
+        ttEl("span", { class: "timeline-step-index", text: `#${step.step_index}` }),
+        ttEl("span", { class: "timeline-step-summary", text: ttStepSummary(step), title: ttStepSummary(step) }),
+        ttEl("span", { class: "timeline-step-badges" }, badges),
+      ],
+    );
+    nodes.push(item);
+  });
+  container.replaceChildren(...nodes);
+  const active = container.querySelector(".timeline-step.active");
+  if (active) active.scrollIntoView({ block: "nearest" });
+}
+
+function ttSetTab(tab) {
+  timeline.tab = tab;
+  document.querySelectorAll("#timeline-tabs .timeline-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.ttTab === tab);
+  });
+  renderTimelinePane();
+}
+
+function renderTimelinePane() {
+  const pane = document.getElementById("timeline-pane");
+  const detail = timeline.detail;
+  if (!detail) return;
+  const responseIndex = detail.messages.length;
+  const tabs = document.querySelectorAll("#timeline-tabs .timeline-tab");
+  tabs.forEach((b) => {
+    const label = { request: "Request", response: "Response", files: "Files", details: "Details" }[b.dataset.ttTab];
+    let suffix = "";
+    if (b.dataset.ttTab === "request") suffix = ` (${detail.messages.length})`;
+    if (b.dataset.ttTab === "files" && detail.file_changes.length) suffix = ` (${detail.file_changes.length})`;
+    b.textContent = label + suffix;
+  });
+
+  const children = [];
+  if (timeline.tab === "request") {
+    children.push(renderSystemPromptSection(detail));
+    children.push(renderToolsSection(detail));
+    children.push(
+      ttEl("div", {
+        class: "tt-note",
+        text: "This is the exact message list sent to the model at this step. Edit any text, tool result or tool call, then fork to see what happens instead.",
+      }),
+    );
+    detail.messages.forEach((message, mi) => children.push(renderTraceMessage(message, mi, false)));
+  } else if (timeline.tab === "response") {
+    if (detail.step.error) {
+      children.push(ttEl("div", { class: "tt-note danger", text: `The request failed: ${detail.step.error}` }));
+    }
+    if (detail.response) {
+      children.push(
+        ttEl("div", {
+          class: "tt-note",
+          text: "What the model answered. Editing it switches to “Keep response, re-run tools”: the fork continues as if the model had said this.",
+        }),
+      );
+      children.push(renderTraceMessage(detail.response, responseIndex, true));
+    } else if (!detail.step.error) {
+      children.push(ttEl("div", { class: "tt-note", text: "No response was recorded (the request was cancelled)." }));
+    }
+  } else if (timeline.tab === "files") {
+    if (detail.untracked_side_effects) {
+      children.push(
+        ttEl("div", {
+          class: "tt-note warn",
+          text: "This step ran shell or MCP tools. Their side effects are not recorded and cannot be restored.",
+        }),
+      );
+    }
+    if (!detail.file_changes.length) {
+      children.push(ttEl("div", { class: "tt-note", text: "No file tools changed anything at this step." }));
+    }
+    for (const change of detail.file_changes) {
+      children.push(
+        ttEl("div", { class: "tt-message" }, [
+          ttEl("div", { class: "tt-message-head" }, [
+            ttEl("span", { text: change.path }),
+            ttEl("span", { text: `${change.tool_name} · ${change.before_kind} → ${change.after_kind}` }),
+          ]),
+          ttEl("div", { class: "tt-block" }, [
+            change.diff !== null && change.diff !== undefined
+              ? renderDiff(change.diff)
+              : ttEl("div", { class: "tt-pre", text: "(binary or too large to diff)" }),
+          ]),
+        ]),
+      );
+    }
+    if (timeline.restorePlan) children.push(renderRestorePlan(timeline.restorePlan));
+  } else {
+    const s = detail.step;
+    const rows = [
+      ["Step", `#${s.step_index} (turn iteration ${s.iteration})`],
+      ["Step id", s.id],
+      ["Recorded", new Date(s.created_at).toLocaleString()],
+      ["Provider", s.provider],
+      ["Model", s.model],
+      ["Max tokens", s.max_tokens],
+      ["Temperature", s.temperature],
+      ["Effort", s.effort || "—"],
+      ["Tokens", `${s.input_tokens} in / ${s.output_tokens} out`],
+      ["Latency", `${s.duration_ms} ms`],
+      ["Messages sent", s.message_hashes.length],
+    ];
+    children.push(ttEl("dl", { class: "tt-kv" }, rows.flatMap(([k, v]) => [ttEl("dt", { text: k }), ttEl("dd", { text: String(v) })])));
+  }
+  pane.replaceChildren(...children);
+  pane.scrollTop = 0;
+}
+
+function renderSystemPromptSection(detail) {
+  const effective = detail.system_prompt || "";
+  const base = detail.base_system_prompt ?? effective;
+  const editing = timeline.systemPromptEdit !== null;
+  const body = [];
+  if (base !== effective) {
+    body.push(ttEl("div", { class: "tt-note", text: "Active skills were prepended to the base prompt when this was sent. Edits replace the base prompt; skills are added again on replay." }));
+  }
+  if (editing) {
+    const area = ttEl("textarea", { oninput: (e) => { timeline.systemPromptEdit = e.target.value; updateTimelineFooter(); } });
+    area.value = timeline.systemPromptEdit;
+    body.push(area);
+    body.push(ttEl("div", { class: "tt-block-actions" }, [
+      ttEl("button", { class: "secondary", text: "Revert", onclick: () => { timeline.systemPromptEdit = null; renderTimelinePane(); updateTimelineFooter(); } }),
+    ]));
+  } else {
+    body.push(ttEl("pre", { class: "tt-pre", text: effective || "(no system prompt)" }));
+    body.push(ttEl("div", { class: "tt-block-actions" }, [
+      ttEl("button", { class: "secondary", text: "Edit for fork", onclick: () => { timeline.systemPromptEdit = base; renderTimelinePane(); updateTimelineFooter(); } }),
+    ]));
+  }
+  const details = ttEl("details", { class: "tt-section", open: editing }, [
+    ttEl("summary", { text: `System prompt · ${effective.length} chars${editing ? " · edited" : ""}` }),
+    ttEl("div", { class: "tt-section-body" }, body),
+  ]);
+  return details;
+}
+
+function renderToolsSection(detail) {
+  return ttEl("details", { class: "tt-section" }, [
+    ttEl("summary", { text: `Tools offered · ${detail.tools.length}` }),
+    ttEl(
+      "div",
+      { class: "tt-section-body" },
+      detail.tools.map((tool) =>
+        ttEl("details", {}, [
+          ttEl("summary", { style: "font-size:13px; cursor:pointer", text: tool.name }),
+          ttEl("pre", { class: "tt-pre", text: `${tool.description}\n\n${JSON.stringify(tool.input_schema, null, 2)}` }),
+        ]),
+      ),
+    ),
+  ]);
+}
+
+function ttBlockText(block) {
+  switch (block.type) {
+    case "text":
+    case "thinking":
+      return block.text || "";
+    case "tool_use":
+      return JSON.stringify(block.input ?? {}, null, 2);
+    case "tool_result":
+      return block.content || "";
+    case "image":
+      return `[image ${block.source?.media_type || ""}, ${Math.round((block.source?.omitted_bytes || 0) / 1024)} KB of base64 not shown]`;
+    default:
+      return JSON.stringify(block, null, 2);
+  }
+}
+
+function ttEditableField(block) {
+  if (block.type === "text" || block.type === "thinking") return "text";
+  if (block.type === "tool_result") return "content";
+  if (block.type === "tool_use") return "input";
+  return null;
+}
+
+function renderTraceMessage(message, mi, isResponse) {
+  const blocks = (message.content || []).map((raw, bi) => {
+    const block = { ...raw, type: raw.type || raw.block_type };
+    return renderTraceBlock(block, mi, bi, isResponse);
+  });
+  return ttEl("div", { class: `tt-message ${message.role}${isResponse ? " response" : ""}` }, [
+    ttEl("div", { class: "tt-message-head" }, [
+      ttEl("span", { text: isResponse ? "assistant · response" : `[${mi}] ${message.role}` }),
+      ttEl("span", { text: `${blocks.length} block${blocks.length === 1 ? "" : "s"}` }),
+    ]),
+    ...blocks,
+  ]);
+}
+
+function renderTraceBlock(block, mi, bi, isResponse) {
+  const key = `${mi}:${bi}`;
+  const edit = timeline.edits.get(key);
+  const field = ttEditableField(block);
+  const editing = timeline.editing.has(key);
+
+  const head = [ttEl("strong", { text: block.type })];
+  if (block.type === "tool_use") head.push(ttEl("span", { text: `${block.name} · ${block.id}` }));
+  if (block.type === "tool_result") {
+    head.push(ttEl("span", { text: block.tool_use_id || "" }));
+    if (block.is_error) head.push(ttEl("span", { class: "tt-badge danger", text: "error" }));
+  }
+  if (edit?.remove) head.push(ttEl("span", { class: "tt-badge edited", text: "removed" }));
+  else if (edit) head.push(ttEl("span", { class: "tt-badge edited", text: "edited" }));
+
+  const actions = [];
+  if (field) {
+    actions.push(
+      ttEl("button", {
+        class: "secondary",
+        text: editing ? "Done" : "Edit",
+        onclick: () => {
+          if (editing) timeline.editing.delete(key);
+          else timeline.editing.add(key);
+          renderTimelinePane();
+        },
+      }),
+    );
+  }
+  actions.push(
+    ttEl("button", {
+      class: "secondary",
+      text: edit?.remove ? "Restore" : "Remove",
+      title: "Drop this block from the forked conversation",
+      onclick: () => {
+        if (edit?.remove) timeline.edits.delete(key);
+        else timeline.edits.set(key, { message_index: mi, block_index: bi, remove: true });
+        if (isResponse) ttSwitchToResponseMode();
+        renderTimelinePane();
+        updateTimelineFooter();
+      },
+    }),
+  );
+  if (edit && !edit.remove) {
+    actions.push(
+      ttEl("button", {
+        class: "secondary",
+        text: "Revert",
+        onclick: () => {
+          timeline.edits.delete(key);
+          timeline.editing.delete(key);
+          renderTimelinePane();
+          updateTimelineFooter();
+        },
+      }),
+    );
+  }
+  head.push(ttEl("span", { class: "tt-block-actions" }, actions));
+
+  const current = edit && !edit.remove && edit[field] !== undefined ? edit[field] : ttBlockText(block);
+  let body;
+  if (editing && field) {
+    body = ttEl("textarea", {
+      oninput: (e) => {
+        timeline.edits.set(key, { message_index: mi, block_index: bi, [field]: e.target.value });
+        if (isResponse) ttSwitchToResponseMode();
+        updateTimelineFooter();
+      },
+    });
+    body.value = current;
+  } else {
+    body = ttEl("pre", { class: "tt-pre", text: current });
+  }
+
+  return ttEl("div", { class: `tt-block${edit ? " edited" : ""}${edit?.remove ? " removed" : ""}` }, [
+    ttEl("div", { class: "tt-block-head" }, head),
+    body,
+  ]);
+}
+
+function renderDiff(diff) {
+  const pre = ttEl("pre", { class: "tt-pre tt-diff" });
+  const lines = diff.split("\n");
+  for (const line of lines) {
+    let cls = null;
+    if (line.startsWith("+++") || line.startsWith("---")) cls = "hunk";
+    else if (line.startsWith("+")) cls = "add";
+    else if (line.startsWith("-")) cls = "del";
+    else if (line.startsWith("@@")) cls = "hunk";
+    pre.append(ttEl("span", { class: cls, text: `${line}\n` }));
+  }
+  if (!diff.trim()) pre.textContent = "(no textual change)";
+  return pre;
+}
+
+function renderRestorePlan(plan) {
+  const actionable = plan.actions.filter((a) => a.op !== "unchanged");
+  const children = [
+    ttEl("summary", {
+      text: `Restoring to before this step would change ${actionable.length} file${actionable.length === 1 ? "" : "s"}${plan.conflicts ? ` · ${plan.conflicts} changed outside this conversation` : ""}`,
+    }),
+  ];
+  const rows = plan.actions.map((a) =>
+    ttEl("div", { class: "tt-block-head" }, [
+      ttEl("strong", { text: a.op.replace("_", " ") }),
+      ttEl("span", { text: a.path }),
+      a.conflict ? ttEl("span", { class: "tt-badge warn", text: "changed outside" }) : null,
+    ]),
+  );
+  children.push(ttEl("div", { class: "tt-section-body" }, rows));
+  return ttEl("details", { class: "tt-section", open: true }, children);
+}
+
+async function loadRestorePlan(stepId, token) {
+  try {
+    const plan = await api(`/api/trace/steps/${stepId}/restore-plan`);
+    if (token !== timeline.loadToken) return;
+    timeline.restorePlan = plan;
+    updateTimelineFooter();
+    if (timeline.tab === "files") renderTimelinePane();
+  } catch (err) {
+    timeline.restorePlan = null;
+  }
+}
+
+function ttMode() {
+  return document.querySelector('input[name="tt-mode"]:checked')?.value || "request";
+}
+
+function ttSwitchToResponseMode() {
+  const radio = document.querySelector('input[name="tt-mode"][value="response"]');
+  if (radio && !radio.disabled) radio.checked = true;
+}
+
+function ttResponseHasToolCalls() {
+  const response = timeline.detail?.response;
+  if (!response) return false;
+  const mi = timeline.detail.messages.length;
+  return (response.content || []).some(
+    (b, bi) => (b.type || b.block_type) === "tool_use" && !timeline.edits.get(`${mi}:${bi}`)?.remove,
+  );
+}
+
+function updateTimelineFooter() {
+  const detail = timeline.detail;
+  if (!detail) return;
+  const responseRadio = document.querySelector('input[name="tt-mode"][value="response"]');
+  responseRadio.disabled = !detail.response;
+  if (responseRadio.disabled && responseRadio.checked) {
+    document.querySelector('input[name="tt-mode"][value="request"]').checked = true;
+  }
+
+  const plan = timeline.restorePlan;
+  const restore = document.getElementById("timeline-restore");
+  const actionable = plan ? plan.actions.filter((a) => a.op !== "unchanged").length : 0;
+  restore.disabled = !plan || actionable === 0;
+  if (restore.disabled) restore.checked = false;
+  restore.parentElement.title = plan
+    ? actionable
+      ? `Restore ${actionable} file(s) to their state before step #${detail.step.step_index}`
+      : "Files already match their state before this step"
+    : "Checking files…";
+  document.getElementById("timeline-force-label").hidden = !(restore.checked && plan && plan.conflicts);
+
+  const mode = ttMode();
+  const responseIndex = detail.messages.length;
+  const responseEdits = [...timeline.edits.values()].some((e) => e.message_index === responseIndex);
+  const canReplay = mode === "request" || ttResponseHasToolCalls();
+  const replayButton = document.getElementById("timeline-replay");
+  replayButton.disabled = timeline.busy || !canReplay;
+  document.getElementById("timeline-fork").disabled = timeline.busy;
+
+  const notes = [];
+  const editCount = timeline.edits.size + (timeline.systemPromptEdit !== null ? 1 : 0);
+  if (editCount) notes.push(`${editCount} edit${editCount === 1 ? "" : "s"}`);
+  if (mode === "request" && responseEdits) notes.push("response edits are ignored when re-asking the model");
+  if (mode === "response" && !canReplay) notes.push("the response has no tool calls left to run, so a fork can only be continued with a new message");
+  if (restore.checked && plan) {
+    notes.push(`${actionable} file${actionable === 1 ? "" : "s"} will be restored`);
+    if (plan.conflicts) notes.push(`${plan.conflicts} of them changed outside this conversation`);
+  } else if (plan && actionable) {
+    notes.push(`files changed at or after this step stay as they are now (tick “Restore files” to roll them back)`);
+  }
+  notes.push("The original conversation is never modified; forking creates a new one.");
+  const note = document.getElementById("timeline-footer-note");
+  note.classList.remove("danger");
+  note.textContent = notes.join(" · ");
+}
+
+function ttBuildForkPayload() {
+  const detail = timeline.detail;
+  const mode = ttMode();
+  const responseIndex = detail.messages.length;
+  const edits = [];
+  for (const edit of timeline.edits.values()) {
+    if (mode === "request" && edit.message_index >= responseIndex) continue;
+    const out = { message_index: edit.message_index, block_index: edit.block_index };
+    if (edit.remove) out.remove = true;
+    if (edit.text !== undefined) out.text = edit.text;
+    if (edit.content !== undefined) out.content = edit.content;
+    if (edit.input !== undefined) {
+      try {
+        out.input = JSON.parse(edit.input);
+      } catch (err) {
+        throw new Error(`Tool call arguments in message ${edit.message_index}, block ${edit.block_index} are not valid JSON: ${err.message}`);
+      }
+    }
+    edits.push(out);
+  }
+  const payload = { mode, edits };
+  if (timeline.systemPromptEdit !== null) payload.system_prompt = timeline.systemPromptEdit;
+  const model = document.getElementById("timeline-model").value;
+  if (model && model !== detail.step.model) payload.model = model;
+  const restore = document.getElementById("timeline-restore");
+  if (restore.checked && !restore.disabled) {
+    payload.restore_files = true;
+    payload.force = document.getElementById("timeline-force").checked;
+  }
+  return payload;
+}
+
+async function forkFromTimeline(replay) {
+  const step = ttCurrentStep();
+  if (!step || timeline.busy) return;
+  const note = document.getElementById("timeline-footer-note");
+  let payload;
+  try {
+    payload = ttBuildForkPayload();
+  } catch (err) {
+    note.textContent = err.message;
+    note.classList.add("danger");
+    return;
+  }
+  if (payload.restore_files && timeline.restorePlan?.conflicts && !payload.force) {
+    note.textContent = "Some files changed outside this conversation. Tick “Overwrite outside changes” to restore them anyway.";
+    note.classList.add("danger");
+    return;
+  }
+
+  timeline.busy = true;
+  updateTimelineFooter();
+  setStatus("Forking…");
+  let result;
+  try {
+    result = await api(`/api/trace/steps/${step.id}/fork`, { method: "POST", body: payload });
+  } catch (err) {
+    timeline.busy = false;
+    updateTimelineFooter();
+    note.textContent = `Fork failed: ${err.message}`;
+    note.classList.add("danger");
+    setStatus("Fork failed");
+    return;
+  } finally {
+    timeline.busy = false;
+  }
+
+  const failed = (result.restored || []).filter((o) => !o.ok);
+  ttResetEdits();
+  document.getElementById("timeline-modal").classList.remove("open");
+  await loadConversations();
+  await selectConversation(result.conversation_id);
+  const restoredCount = (result.restored || []).filter((o) => o.ok && o.op !== "unchanged").length;
+  let status = `Forked from step #${step.step_index}`;
+  if (restoredCount) status += ` · restored ${restoredCount} file${restoredCount === 1 ? "" : "s"}`;
+  setStatus(status);
+  if (failed.length) {
+    alert(`Some files could not be restored:\n\n${failed.map((o) => `${o.path}: ${o.message}`).join("\n")}`);
+  }
+  if (replay && result.replay_start !== "nothing") {
+    await sendMessageStreaming(null, null, {
+      url: `/api/conversations/${result.conversation_id}/replay/stream`,
+      body: {},
+    });
+  }
+}
+
+function bindTimelineEvents() {
+  document.getElementById("show-timeline").addEventListener("click", () => openTimeline());
+  document.getElementById("close-timeline").addEventListener("click", closeTimeline);
+  document.getElementById("timeline-modal").addEventListener("click", (e) => {
+    if (e.target.id === "timeline-modal") closeTimeline();
+  });
+  document.getElementById("fork-banner").addEventListener("click", (e) => {
+    const { parent, stepId } = e.currentTarget.dataset;
+    if (parent) openTimeline(parent, stepId || null);
+  });
+  const range = document.getElementById("timeline-range");
+  let rangeTimer = null;
+  range.addEventListener("input", () => {
+    clearTimeout(rangeTimer);
+    const value = Number(range.value);
+    rangeTimer = setTimeout(() => selectTimelineStep(value), 60);
+  });
+  document.getElementById("timeline-prev").addEventListener("click", () => selectTimelineStep(timeline.index - 1));
+  document.getElementById("timeline-next").addEventListener("click", () => selectTimelineStep(timeline.index + 1));
+  document.querySelectorAll("#timeline-tabs .timeline-tab").forEach((b) => {
+    b.addEventListener("click", () => ttSetTab(b.dataset.ttTab));
+  });
+  document.querySelectorAll('input[name="tt-mode"]').forEach((r) => r.addEventListener("change", updateTimelineFooter));
+  document.getElementById("timeline-restore").addEventListener("change", updateTimelineFooter);
+  document.getElementById("timeline-force").addEventListener("change", updateTimelineFooter);
+  document.getElementById("timeline-fork").addEventListener("click", () => forkFromTimeline(false));
+  document.getElementById("timeline-replay").addEventListener("click", () => forkFromTimeline(true));
+  document.addEventListener("keydown", (e) => {
+    if (!document.getElementById("timeline-modal").classList.contains("open")) return;
+    const typing = ["TEXTAREA", "INPUT", "SELECT"].includes(e.target.tagName) && e.target.type !== "range";
+    if (e.key === "Escape") {
+      closeTimeline();
+    } else if (!typing && e.key === "ArrowLeft") {
+      e.preventDefault();
+      selectTimelineStep(timeline.index - 1);
+    } else if (!typing && e.key === "ArrowRight") {
+      e.preventDefault();
+      selectTimelineStep(timeline.index + 1);
+    } else if (!typing && e.key === "Enter" && e.target.classList?.contains("timeline-step")) {
+      e.target.click();
+    }
+  });
 }

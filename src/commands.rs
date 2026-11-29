@@ -1215,6 +1215,42 @@ pub async fn handle_slash_command(
             handle_resume_command(agent, tui).await?;
             Ok(true)
         }
+        "/timeline" => {
+            if let Err(e) =
+                crate::time_travel_commands::handle_timeline_command(agent, &parts[1..]).await
+            {
+                app_eprintln!("{} {}", "✗".red(), e);
+            }
+            Ok(true)
+        }
+        "/rewind" => {
+            if let Err(e) =
+                crate::time_travel_commands::handle_rewind_command(agent, &parts[1..]).await
+            {
+                app_eprintln!("{} {}", "✗".red(), e);
+            }
+            Ok(true)
+        }
+        "/replay" => {
+            // Interactive mode routes /replay through the normal response
+            // pipeline (spinner, streaming, ESC); this is the fallback.
+            let result = agent
+                .continue_conversation(
+                    None,
+                    None,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+                .await;
+            match result {
+                Ok(response) => {
+                    if let Err(e) = formatter.print_formatted(&response) {
+                        app_eprintln!("{} formatting response: {}", "Error".red(), e);
+                    }
+                }
+                Err(e) => app_eprintln!("{} {}", "✗".red(), e),
+            }
+            Ok(true)
+        }
         "/clear" => {
             match agent.clear_conversation_keep_agents_md().await {
                 Ok(_) => {

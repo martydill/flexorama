@@ -129,6 +129,8 @@ pub struct Agent {
     effort: crate::config::EffortLevel,
     max_tokens: u32,
     temperature: f32,
+    // Time-travel trace recorder (present when a database is configured)
+    trace: Option<Arc<crate::trace::TraceRecorder>>,
 }
 
 impl Agent {
@@ -228,6 +230,7 @@ impl Agent {
             effort: config.effort,
             max_tokens: config.max_tokens,
             temperature: config.temperature,
+            trace: None,
         }
     }
 
@@ -456,6 +459,11 @@ impl Agent {
     }
 
     pub fn with_database_manager(mut self, database_manager: Arc<DatabaseManager>) -> Self {
+        if crate::trace::tracing_enabled() {
+            self.trace = Some(Arc::new(crate::trace::TraceRecorder::new(
+                database_manager.clone(),
+            )));
+        }
         self.conversation_manager.database_manager = Some(database_manager);
         self
     }
@@ -903,6 +911,11 @@ impl Agent {
             return Ok("".to_string());
         }
 
+        // A previous turn may have stopped with tool calls that never ran
+        // (cancelled, or a hook aborted). Providers reject a tool call without
+        // a result, so close them out before the new message.
+        self.close_pending_tool_calls();
+
         // Add cleaned user message to conversation
         self.conversation_manager.conversation.push(Message {
             role: "user".to_string(),
@@ -918,29 +931,96 @@ impl Agent {
             warn!("Failed to save user message to database: {}", e);
         }
 
+        self.run_agent_loop(
+            &cleaned_message,
+            on_stream_content,
+            on_tool_event,
+            cancellation_flag,
+        )
+        .await
+    }
+
+    /// Continue the current conversation without a new user message.
+    ///
+    /// Used to replay a fork: if the conversation ends with tool calls that
+    /// have no results yet, they are run first; if it ends with a user message
+    /// or tool results, the model is asked again.
+    pub async fn continue_conversation(
+        &mut self,
+        on_stream_content: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
+        on_tool_event: Option<Arc<dyn Fn(StreamToolEvent) + Send + Sync + 'static>>,
+        cancellation_flag: Arc<AtomicBool>,
+    ) -> Result<String> {
+        use crate::trace::{replay_start, tool_calls_in, ReplayStart};
+
+        match replay_start(&self.conversation_manager.conversation) {
+            ReplayStart::Nothing => {
+                return Err(anyhow!(
+                    "Nothing to replay: the conversation ends with a final reply. \
+                     Fork from an earlier step, or send a new message."
+                ));
+            }
+            ReplayStart::RunPendingTools => {
+                let pending = self
+                    .conversation_manager
+                    .conversation
+                    .last()
+                    .map(tool_calls_in)
+                    .unwrap_or_default();
+                let results = self
+                    .run_tool_calls(&pending, &on_tool_event, &cancellation_flag, None)
+                    .await?;
+                self.push_tool_results(results);
+                self.save_trace_head().await;
+            }
+            ReplayStart::AskModel => {}
+        }
+
+        let request = self
+            .conversation_manager
+            .conversation
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && m.content.iter().any(|b| b.block_type == "text"))
+            .and_then(|m| m.content.iter().find_map(|b| b.text.clone()))
+            .unwrap_or_default();
+        self.run_agent_loop(&request, on_stream_content, on_tool_event, cancellation_flag)
+            .await
+    }
+
+    /// The model/tool loop shared by new messages and replays. Expects the
+    /// conversation to end with something the model should answer.
+    async fn run_agent_loop(
+        &mut self,
+        cleaned_message: &str,
+        on_stream_content: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
+        on_tool_event: Option<Arc<dyn Fn(StreamToolEvent) + Send + Sync + 'static>>,
+        cancellation_flag: Arc<AtomicBool>,
+    ) -> Result<String> {
         // Refresh MCP tools before processing the message (only if they have changed)
         if let Err(e) = self.refresh_mcp_tools().await {
             warn!("Failed to refresh MCP tools: {}", e);
             error!("MCP tools may not be available - some tool calls might fail");
         }
 
-        // Inject active skills into system prompt
+        // Active skills are prepended to the system prompt for this turn only;
+        // the stored base prompt is left untouched so it does not accumulate.
+        let base_system_prompt = self.conversation_manager.system_prompt.clone();
+        let mut effective_system_prompt = base_system_prompt.clone();
         if let Some(skill_manager) = &self.skill_manager {
             let manager = skill_manager.lock().await;
             let skills_content = manager.get_active_skills_content();
 
             if !skills_content.is_empty() {
-                // Prepend skills to system prompt
-                let current_prompt = self
-                    .conversation_manager
-                    .system_prompt
-                    .clone()
-                    .unwrap_or_default();
-                let enhanced_prompt = format!("{}\n\n{}", skills_content, current_prompt);
-                self.conversation_manager.system_prompt = Some(enhanced_prompt);
+                effective_system_prompt = Some(format!(
+                    "{}\n\n{}",
+                    skills_content,
+                    base_system_prompt.clone().unwrap_or_default()
+                ));
             }
         }
 
+        let turn_id = uuid::Uuid::new_v4().to_string();
         let mut final_response = String::new();
         let mut final_response_tokens: Option<i32> = None;
         let max_iterations = 500;
@@ -959,12 +1039,26 @@ impl Agent {
             let available_tools: Vec<Tool> = {
                 let tools = self.tools.read().await;
                 let registry = self.tool_registry.read().await;
-                tools
+                let mut tools: Vec<Tool> = tools
                     .values()
                     .filter(|tool| !self.plan_mode || registry.is_readonly(&tool.name))
                     .cloned()
-                    .collect()
+                    .collect();
+                // Stable order keeps requests reproducible (and cache-friendly).
+                tools.sort_by(|a, b| a.name.cmp(&b.name));
+                tools
             };
+
+            // Record exactly what is about to be sent.
+            let step = self
+                .begin_trace_step(
+                    &turn_id,
+                    iteration as i64,
+                    effective_system_prompt.as_deref(),
+                    base_system_prompt.as_deref(),
+                    &available_tools,
+                )
+                .await;
 
             // Call Anthropic API with streaming if callback provided
             let response = if let Some(ref on_content) = on_stream_content {
@@ -975,12 +1069,12 @@ impl Agent {
                         &available_tools,
                         self.max_tokens,
                         self.temperature,
-                        self.conversation_manager.system_prompt.as_ref(),
+                        effective_system_prompt.as_ref(),
                         self.effort,
                         Arc::clone(on_content),
                         cancellation_flag.clone(),
                     )
-                    .await?
+                    .await
             } else {
                 self.client
                     .create_message(
@@ -989,12 +1083,24 @@ impl Agent {
                         &available_tools,
                         self.max_tokens,
                         self.temperature,
-                        self.conversation_manager.system_prompt.as_ref(),
+                        effective_system_prompt.as_ref(),
                         self.effort,
                         cancellation_flag.clone(),
                     )
-                    .await?
+                    .await
             };
+            let response = match response {
+                Ok(response) => {
+                    self.finish_trace_step(&step, Ok(&response.content), response.usage.as_ref())
+                        .await;
+                    response
+                }
+                Err(e) => {
+                    self.finish_trace_step(&step, Err(&e.to_string()), None).await;
+                    return Err(e);
+                }
+            };
+            let step_id = step.as_ref().map(|s| s.id.clone());
             // Track token usage
             let response_total_tokens = response
                 .usage
@@ -1046,7 +1152,7 @@ impl Agent {
                 final_response_tokens = Some(response_total_tokens);
 
                 if self.plan_mode && !final_response.is_empty() {
-                    match self.persist_plan(&cleaned_message, &final_response).await {
+                    match self.persist_plan(cleaned_message, &final_response).await {
                         Ok(Some(plan_id)) => {
                             final_response
                                 .push_str(&format!("\n\n_Plan saved with ID: `{}`._", plan_id));
@@ -1070,85 +1176,32 @@ impl Agent {
                 }
             }
 
-            // Execute tool calls. Consecutive read-only tools are run concurrently;
-            // anything that can mutate state runs alone, in order.
-            let tool_results: Vec<ToolResult> = {
-                let readonly_flags: Vec<bool> = {
-                    let registry = self.tool_registry.read().await;
-                    tool_calls
-                        .iter()
-                        .map(|call| registry.is_readonly(&call.name))
-                        .collect()
-                };
-                let mut results = Vec::with_capacity(tool_calls.len());
-                for segment in tool_call_segments(&readonly_flags) {
-                    // Pre-execution phase (hooks, recording, plan mode), in order.
-                    let mut prepared: Vec<(ToolCall, Option<ToolResult>)> =
-                        Vec::with_capacity(segment.len());
-                    for index in segment {
-                        if cancellation_flag.load(Ordering::SeqCst) {
-                            return Err(anyhow::anyhow!("CANCELLED"));
-                        }
-                        prepared.push(
-                            self.prepare_tool_call(&tool_calls[index], &on_tool_event)
-                                .await?,
-                        );
-                    }
-
-                    // Execution phase: run every call that wasn't short-circuited,
-                    // concurrently. Race against the cancellation flag so ESC stops
-                    // long-running tools; dropping the futures kills any child
-                    // process they spawned.
-                    let executed: Vec<ToolResult> = {
-                        let futures = prepared
-                            .iter()
-                            .filter(|(_, early)| early.is_none())
-                            .map(|(call, _)| self.execute_tool_with_display(call));
-                        let all = futures_util::future::join_all(futures);
-                        tokio::pin!(all);
-                        let cancel_watch = async {
-                            loop {
-                                if cancellation_flag.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            }
-                        };
-                        tokio::select! {
-                            executed = &mut all => executed,
-                            _ = cancel_watch => {
-                                return Err(anyhow::anyhow!("CANCELLED"));
-                            }
-                        }
-                    };
-
-                    // Post-execution phase (recording, events, hooks), in order.
-                    let mut executed = executed.into_iter();
-                    for (call, early) in prepared {
-                        match early {
-                            Some(result) => results.push(result),
-                            None => {
-                                let result = executed
-                                    .next()
-                                    .expect("one executed result per runnable tool call");
-                                self.finish_tool_call(&call, &result, &on_tool_event)
-                                    .await?;
-                                results.push(result);
-                            }
-                        }
-                    }
-                }
-                results
-            };
-            let _tool_results_count = tool_results.len();
-
-            // Add assistant's tool use message to conversation
+            // Add assistant's tool use message to conversation before running
+            // the tools, so a cancelled turn still records what was requested.
             let assistant_content: Vec<ContentBlock> = response.content.into_iter().collect();
 
             self.conversation_manager.conversation.push(Message {
                 role: "assistant".to_string(),
                 content: assistant_content.clone(),
             });
+
+            let tool_results = match self
+                .run_tool_calls(
+                    &tool_calls,
+                    &on_tool_event,
+                    &cancellation_flag,
+                    step_id.as_deref(),
+                )
+                .await
+            {
+                Ok(results) => results,
+                Err(e) => {
+                    // The tool calls stay pending: `continue_conversation`
+                    // can run them again, and a new message closes them out.
+                    self.save_trace_head().await;
+                    return Err(e);
+                }
+            };
 
             // Save assistant response to database
             if let Err(e) = self
@@ -1163,17 +1216,8 @@ impl Agent {
                 warn!("Failed to save assistant message to database: {}", e);
             }
 
-            // Add tool results to conversation
-            for result in tool_results {
-                self.conversation_manager.conversation.push(Message {
-                    role: "user".to_string(),
-                    content: vec![ContentBlock::tool_result(
-                        result.tool_use_id,
-                        result.content,
-                        Some(result.is_error),
-                    )],
-                });
-            }
+            self.push_tool_results(tool_results);
+            self.save_trace_head().await;
         }
 
         if iteration >= max_iterations {
@@ -1200,6 +1244,7 @@ impl Agent {
                 warn!("Failed to save final assistant message to database: {}", e);
             }
         }
+        self.save_trace_head().await;
         if let Some(hook_manager) = &self.hook_manager {
             // Use SubagentStop when in subagent mode, Stop otherwise
             let hook_decision = if self.conversation_manager.subagent.is_some() {
@@ -1225,9 +1270,236 @@ impl Agent {
                 return Err(anyhow!(reason));
             }
         }
-
         debug!("Final response generated ({} chars)", final_response.len());
         Ok(final_response)
+    }
+
+    /// Give every unanswered tool call at the end of the conversation an
+    /// error result, so the conversation is valid to send again.
+    fn close_pending_tool_calls(&mut self) {
+        use crate::trace::{replay_start, tool_calls_in, ReplayStart};
+        if replay_start(&self.conversation_manager.conversation) != ReplayStart::RunPendingTools {
+            return;
+        }
+        let pending = self
+            .conversation_manager
+            .conversation
+            .last()
+            .map(tool_calls_in)
+            .unwrap_or_default();
+        let results = pending
+            .into_iter()
+            .map(|call| ToolResult {
+                tool_use_id: call.id,
+                content: "Tool call was cancelled before it completed.".to_string(),
+                is_error: true,
+            })
+            .collect();
+        self.push_tool_results(results);
+    }
+
+    fn push_tool_results(&mut self, results: Vec<ToolResult>) {
+        for result in results {
+            self.conversation_manager.conversation.push(Message {
+                role: "user".to_string(),
+                content: vec![ContentBlock::tool_result(
+                    result.tool_use_id,
+                    result.content,
+                    Some(result.is_error),
+                )],
+            });
+        }
+    }
+
+    /// Run a batch of tool calls. Consecutive read-only tools run concurrently;
+    /// anything that can mutate state runs alone, in order. Changes file tools
+    /// make are recorded against `step_id` for time-travel restore.
+    async fn run_tool_calls(
+        &self,
+        tool_calls: &[ToolCall],
+        on_tool_event: &Option<Arc<dyn Fn(StreamToolEvent) + Send + Sync + 'static>>,
+        cancellation_flag: &Arc<AtomicBool>,
+        step_id: Option<&str>,
+    ) -> Result<Vec<ToolResult>> {
+        let readonly_flags: Vec<bool> = {
+            let registry = self.tool_registry.read().await;
+            tool_calls
+                .iter()
+                .map(|call| registry.is_readonly(&call.name))
+                .collect()
+        };
+        let mut results = Vec::with_capacity(tool_calls.len());
+        for segment in tool_call_segments(&readonly_flags) {
+            // Pre-execution phase (hooks, recording, plan mode), in order.
+            let mut prepared: Vec<(ToolCall, Option<ToolResult>)> =
+                Vec::with_capacity(segment.len());
+            for index in segment {
+                if cancellation_flag.load(Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("CANCELLED"));
+                }
+                prepared.push(self.prepare_tool_call(&tool_calls[index], on_tool_event).await?);
+            }
+
+            // Snapshot the files the mutating calls in this segment may touch.
+            // (Mutating calls always run alone, so before/after is exact.)
+            let snapshots: Vec<Vec<(std::path::PathBuf, _)>> = if self.trace.is_some() {
+                prepared
+                    .iter()
+                    .map(|(call, early)| {
+                        if early.is_some() {
+                            return Vec::new();
+                        }
+                        crate::trace::mutated_paths(call)
+                            .into_iter()
+                            .map(|p| {
+                                let tree = crate::trace::capture_tree(&p);
+                                (p, tree)
+                            })
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            // Execution phase: run every call that wasn't short-circuited,
+            // concurrently. Race against the cancellation flag so ESC stops
+            // long-running tools; dropping the futures kills any child
+            // process they spawned.
+            let executed: Vec<ToolResult> = {
+                let futures = prepared
+                    .iter()
+                    .filter(|(_, early)| early.is_none())
+                    .map(|(call, _)| self.execute_tool_with_display(call));
+                let all = futures_util::future::join_all(futures);
+                tokio::pin!(all);
+                let cancel_watch = async {
+                    loop {
+                        if cancellation_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                };
+                tokio::select! {
+                    executed = &mut all => executed,
+                    _ = cancel_watch => {
+                        return Err(anyhow::anyhow!("CANCELLED"));
+                    }
+                }
+            };
+
+            if let (Some(trace), Some(conversation_id)) = (
+                &self.trace,
+                self.conversation_manager.current_conversation_id.as_deref(),
+            ) {
+                for ((call, _), paths) in prepared.iter().zip(&snapshots) {
+                    for (root, before) in paths {
+                        let after = crate::trace::capture_tree(root);
+                        for (path, b, a) in crate::trace::diff_trees(before, &after) {
+                            if let Err(e) = trace
+                                .record_file_change(conversation_id, step_id, call, &path, &b, &a)
+                                .await
+                            {
+                                warn!("Failed to record file change for {}: {}", path.display(), e);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Post-execution phase (recording, events, hooks), in order.
+            let mut executed = executed.into_iter();
+            for (call, early) in prepared {
+                match early {
+                    Some(result) => results.push(result),
+                    None => {
+                        let result = executed
+                            .next()
+                            .expect("one executed result per runnable tool call");
+                        self.finish_tool_call(&call, &result, on_tool_event).await?;
+                        results.push(result);
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn begin_trace_step(
+        &self,
+        turn_id: &str,
+        iteration: i64,
+        system_prompt: Option<&str>,
+        base_system_prompt: Option<&str>,
+        tools: &[Tool],
+    ) -> Option<crate::trace::StepHandle> {
+        let trace = self.trace.as_ref()?;
+        let conversation_id = self.conversation_manager.current_conversation_id.as_deref()?;
+        let provider = self.provider.to_string();
+        let effort = self.effort.to_string();
+        match trace
+            .begin_step(crate::trace::StepInput {
+                conversation_id,
+                turn_id,
+                iteration,
+                model: &self.model,
+                provider: &provider,
+                system_prompt,
+                base_system_prompt,
+                tools,
+                messages: &self.conversation_manager.conversation,
+                max_tokens: self.max_tokens,
+                temperature: self.temperature,
+                effort: &effort,
+            })
+            .await
+        {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                warn!("Failed to record trace step: {}", e);
+                None
+            }
+        }
+    }
+
+    async fn finish_trace_step(
+        &self,
+        step: &Option<crate::trace::StepHandle>,
+        response: std::result::Result<&[ContentBlock], &str>,
+        usage: Option<&Usage>,
+    ) {
+        if let (Some(trace), Some(step)) = (&self.trace, step) {
+            let (input, output) = usage.map(|u| (u.input_tokens, u.output_tokens)).unwrap_or((0, 0));
+            if let Err(e) = trace.finish_step(step, response, input, output).await {
+                warn!("Failed to complete trace step: {}", e);
+            }
+        }
+    }
+
+    /// Record the exact current message list as the conversation's head, so
+    /// resume and fork see it verbatim.
+    async fn save_trace_head(&self) {
+        if let (Some(trace), Some(conversation_id)) = (
+            &self.trace,
+            self.conversation_manager.current_conversation_id.as_deref(),
+        ) {
+            if let Err(e) = trace
+                .save_head(
+                    conversation_id,
+                    self.conversation_manager.system_prompt.as_deref(),
+                    &self.conversation_manager.conversation,
+                )
+                .await
+            {
+                warn!("Failed to save conversation head: {}", e);
+            }
+        }
+    }
+
+    /// The trace recorder, when time-travel tracing is on.
+    pub fn trace(&self) -> Option<Arc<crate::trace::TraceRecorder>> {
+        self.trace.clone()
     }
 
     pub fn get_token_usage(&self) -> &TokenUsage {
@@ -1473,7 +1745,7 @@ impl Agent {
         let database_manager = self
             .conversation_manager
             .database_manager
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow!("Database is not configured"))?;
 
         let conversation = database_manager
@@ -1497,10 +1769,61 @@ impl Agent {
             &messages,
             &tool_calls,
         );
+
+        // Prefer the exact recorded message list over the reconstruction from
+        // flattened rows: it keeps images, tool-call pairing, context files and
+        // provider signatures intact.
+        match database_manager.trace_get_head(conversation_id).await {
+            Ok(Some(head)) => {
+                self.conversation_manager.conversation = head.messages;
+                self.conversation_manager.system_prompt = head.system_prompt;
+            }
+            Ok(None) => {}
+            Err(e) => warn!(
+                "Conversation {} has an unreadable trace head; using stored messages: {}",
+                conversation_id, e
+            ),
+        }
         self.read_tracker.clear();
         self.sync_todos_for_current_conversation().await;
 
         Ok(())
+    }
+
+    /// Fork the conversation at a recorded step into a new conversation and
+    /// switch to it. With `restore_files`, the working tree is first put back
+    /// to its state before that step (refusing on conflicts unless `force`).
+    pub async fn fork_from_step(
+        &mut self,
+        step_id: &str,
+        request: &crate::trace::ForkRequest,
+        restore_files: bool,
+        force: bool,
+    ) -> Result<(String, Vec<crate::trace::RestoreOutcome>)> {
+        let db = self
+            .conversation_manager
+            .database_manager
+            .clone()
+            .ok_or_else(|| anyhow!("Database is not configured"))?;
+        let state = crate::trace::build_fork_state(&db, step_id, request).await?;
+
+        let outcomes = if restore_files {
+            let plan = crate::trace::plan_restore(
+                &db,
+                &state.source_step.conversation_id,
+                state.source_step.step_index,
+            )
+            .await?;
+            crate::trace::apply_restore(&db, &plan, force).await?
+        } else {
+            Vec::new()
+        };
+
+        let subagent = self.conversation_manager.subagent.clone();
+        let fork_id =
+            crate::trace::create_fork_conversation(&db, &state, subagent.as_deref()).await?;
+        self.resume_conversation(&fork_id).await?;
+        Ok((fork_id, outcomes))
     }
 
     /// Start a new conversation

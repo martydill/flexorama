@@ -183,7 +183,8 @@ pub async fn run_tui_interactive(
         app_println!("> {}", highlighted);
 
         let trimmed = input.trim();
-        if trimmed.starts_with('/')
+        let is_replay = crate::processing::is_replay_command(trimmed);
+        if (trimmed.starts_with('/') && !is_replay)
             || trimmed.starts_with('!')
             || trimmed == "exit"
             || trimmed == "quit"

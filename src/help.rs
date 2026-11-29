@@ -246,6 +246,9 @@ pub fn print_help() {
     app_println!("    /model filter <term>   - Search models by name");
     app_println!("  /search <q>   - Search previous conversations");
     app_println!("  /resume       - Resume a previous conversation");
+    app_println!("  /timeline     - Time travel: list recorded steps (/timeline <n> for details)");
+    app_println!("  /rewind <n>   - Fork at step n (--files restores files, see /timeline help)");
+    app_println!("  /replay       - Continue from where the conversation stands");
     app_println!("  /export       - Export current conversation to Markdown and open in editor");
     app_println!("  /clear        - Clear all conversation context (keeps AGENTS.md if it exists)");
     app_println!("  /reset-stats  - Reset token usage statistics");

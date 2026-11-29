@@ -64,6 +64,30 @@ pub fn create_streaming_renderer(
     (state, callback, spinner)
 }
 
+/// Whether an input is the `/replay` command, which continues the conversation
+/// without a new user message but otherwise renders like a normal response.
+pub fn is_replay_command(input: &str) -> bool {
+    input.trim() == "/replay"
+}
+
+async fn run_agent(
+    input: &str,
+    agent: &mut Agent,
+    on_stream: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_tool_event: Option<Arc<dyn Fn(agent::StreamToolEvent) + Send + Sync>>,
+    cancellation_flag: Arc<AtomicBool>,
+) -> anyhow::Result<String> {
+    if is_replay_command(input) {
+        agent
+            .continue_conversation(on_stream, on_tool_event, cancellation_flag)
+            .await
+    } else {
+        agent
+            .process_message_with_stream(input, on_stream, on_tool_event, cancellation_flag)
+            .await
+    }
+}
+
 /// Process input and handle streaming/non-streaming response
 pub async fn process_input(
     input: &str,
@@ -77,14 +101,14 @@ pub async fn process_input(
     // Show spinner while processing (for both streaming and non-streaming)
     if stream {
         let (streaming_state, stream_callback, spinner) = create_streaming_renderer(formatter, tui);
-        let result = agent
-            .process_message_with_stream(
-                &input,
-                Some(Arc::clone(&stream_callback)),
-                on_tool_event,
-                cancellation_flag.clone(),
-            )
-            .await;
+        let result = run_agent(
+            input,
+            agent,
+            Some(Arc::clone(&stream_callback)),
+            on_tool_event,
+            cancellation_flag.clone(),
+        )
+        .await;
 
         // Clear spinner if it's still showing (in case no chunks arrived)
         if let Some(spinner) = spinner {
@@ -120,9 +144,7 @@ pub async fn process_input(
         }
     } else {
         let spinner = create_spinner();
-        let result = agent
-            .process_message_with_stream(&input, None, on_tool_event, cancellation_flag.clone())
-            .await;
+        let result = run_agent(input, agent, None, on_tool_event, cancellation_flag.clone()).await;
         spinner.finish_and_clear();
 
         match result {

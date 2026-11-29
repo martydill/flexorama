@@ -21,6 +21,7 @@ The hybrid cli/web coding agent that works your way.
  - Customizable system prompt
  - Conversation history stored in a per-project Sqlite DB
  - Session resuming via /resume
+ - Time travel: scrub through every model request, edit any message or response, fork and replay, and restore files ([docs](docs/TIME_TRAVEL.md))
  - Full text conversation search via /search
  - Plan mode and /plan command support for managing plans and toggling plan mode
  - Subagent support via /agent

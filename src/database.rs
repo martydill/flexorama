@@ -241,8 +241,15 @@ impl DatabaseManager {
             .execute(&self.pool)
             .await?;
 
+        crate::trace::run_migrations(&self.pool).await?;
+
         debug!("Database migrations completed successfully");
         Ok(())
+    }
+
+    /// The underlying connection pool (used by the trace store).
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
     /// Get the database path

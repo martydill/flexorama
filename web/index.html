@@ -66,9 +66,15 @@
       /* Tool blocks */
       --tool-bg: #0f0f14;
       --tool-pre-bg: #0a0a0f;
+
+      /* Time travel forks */
+      --fork: #c084fc;
+      --fork-muted: rgba(192, 132, 252, 0.15);
     }
 
     :root.light {
+      --fork: #9333ea;
+      --fork-muted: rgba(147, 51, 234, 0.1);
       --bg: #fafafa;
       --surface: #ffffff;
       --surface-elevated: #f8f8fc;
@@ -1254,6 +1260,397 @@
       color: var(--text);
     }
 
+    /* Time travel */
+    .timeline-modal {
+      width: min(1280px, 96vw);
+      height: min(92vh, 980px);
+      grid-template-rows: auto auto 1fr auto;
+    }
+
+    .timeline-title {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .timeline-header-meta {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .timeline-link {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--fork);
+      cursor: pointer;
+      font-size: 12px;
+      text-decoration: underline;
+    }
+
+    .timeline-scrubber {
+      padding: 10px 20px 12px;
+      border-bottom: 1px solid var(--border);
+      display: grid;
+      gap: 8px;
+    }
+
+    .timeline-scrubber-row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .timeline-scrubber-row input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent);
+      padding: 0;
+      border: none;
+      background: none;
+    }
+
+    .timeline-position {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      color: var(--text-secondary);
+      min-width: 150px;
+      text-align: right;
+    }
+
+    .timeline-ticks {
+      display: flex;
+      gap: 2px;
+      height: 14px;
+      align-items: stretch;
+    }
+
+    .timeline-tick {
+      flex: 1;
+      min-width: 2px;
+      border-radius: 2px;
+      background: var(--border-light);
+      cursor: pointer;
+      position: relative;
+    }
+
+    .timeline-tick.tools { background: var(--accent-muted); }
+    .timeline-tick.reply { background: var(--success-muted); box-shadow: inset 0 -3px 0 var(--success); }
+    .timeline-tick.error { background: var(--danger); }
+    .timeline-tick.files { box-shadow: inset 0 -3px 0 var(--accent); }
+    .timeline-tick.turn-start { margin-left: 4px; }
+    .timeline-tick.active { outline: 2px solid var(--text); outline-offset: 1px; }
+
+    .timeline-tick.fork::after {
+      content: "";
+      position: absolute;
+      top: -5px;
+      left: 50%;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--fork);
+      transform: translateX(-50%);
+    }
+
+    .timeline-main {
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      min-height: 0;
+    }
+
+    .timeline-steps {
+      border-right: 1px solid var(--border);
+      overflow: auto;
+      padding: 6px 8px 12px;
+    }
+
+    .timeline-turn {
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 12px 8px 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .timeline-turn-preview {
+      display: block;
+      text-transform: none;
+      letter-spacing: 0;
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }
+
+    .timeline-step {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 3px 8px;
+      padding: 7px 8px;
+      border-radius: 8px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      font-size: 13px;
+    }
+
+    .timeline-step:hover { background: var(--panel-hover); }
+
+    .timeline-step.active {
+      background: var(--accent-subtle);
+      border-color: var(--accent);
+    }
+
+    .timeline-step-index {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      color: var(--text-muted);
+      padding-top: 1px;
+    }
+
+    .timeline-step-summary {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .timeline-step-badges {
+      grid-column: 2;
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .tt-badge {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--panel);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .tt-badge.warn { color: var(--warning); background: var(--warning-muted); border-color: transparent; }
+    .tt-badge.danger { color: var(--danger); background: var(--danger-muted); border-color: transparent; }
+    .tt-badge.fork { color: var(--fork); background: var(--fork-muted); border-color: transparent; }
+    .tt-badge.files { color: var(--accent); background: var(--accent-muted); border-color: transparent; }
+    .tt-badge.edited { color: var(--accent); border-color: var(--accent); }
+
+    .timeline-detail {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      min-height: 0;
+      min-width: 0;
+    }
+
+    .timeline-tabs {
+      display: flex;
+      gap: 2px;
+      padding: 6px 16px 0;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+
+    button.timeline-tab {
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 8px 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    button.timeline-tab:hover { background: none; color: var(--text); }
+    button.timeline-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+
+    .timeline-pane {
+      overflow: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .timeline-pane > * { flex-shrink: 0; }
+
+    .timeline-modal [hidden] { display: none !important; }
+
+    .tt-note {
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
+    .tt-note.warn { color: var(--warning); background: var(--warning-muted); border-color: transparent; }
+    .tt-note.danger { color: var(--danger); background: var(--danger-muted); border-color: transparent; }
+
+    .tt-section > summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 4px 0;
+    }
+
+    .tt-section-body { display: grid; gap: 8px; padding-top: 6px; }
+
+    .tt-message {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      min-width: 0;
+    }
+
+    .tt-message-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      background: var(--panel);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .tt-message.user .tt-message-head { background: var(--bubble-user); }
+    .tt-message.response { border-color: var(--accent); }
+
+    .tt-block {
+      padding: 8px 10px;
+      border-top: 1px solid var(--border);
+      display: grid;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .tt-block:first-of-type { border-top: none; }
+    .tt-block.edited { box-shadow: inset 3px 0 0 var(--accent); }
+    .tt-block.removed pre { opacity: 0.4; text-decoration: line-through; }
+
+    .tt-block-head {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+
+    .tt-block-head strong { color: var(--text); font-weight: 600; }
+
+    .tt-block-actions {
+      margin-left: auto;
+      display: flex;
+      gap: 4px;
+    }
+
+    .tt-block-actions button {
+      padding: 2px 8px;
+      font-size: 12px;
+    }
+
+    .tt-pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      max-height: 320px;
+      overflow: auto;
+      background: var(--tool-pre-bg);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 6px;
+    }
+
+    .tt-block textarea, .tt-section textarea {
+      width: 100%;
+      min-height: 140px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+    }
+
+    .tt-diff .add { color: var(--success); }
+    .tt-diff .del { color: var(--danger); }
+    .tt-diff .hunk { color: var(--text-muted); }
+
+    .tt-kv {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: 6px 16px;
+      font-size: 13px;
+    }
+
+    .tt-kv dt { color: var(--text-muted); }
+    .tt-kv dd { margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; word-break: break-all; }
+
+    .timeline-footer {
+      border-top: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      gap: 10px 18px;
+      align-items: center;
+      flex-wrap: wrap;
+      background: var(--surface-elevated);
+    }
+
+    .timeline-footer label {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      font-size: 13px;
+      white-space: nowrap;
+    }
+
+    .timeline-footer input[type="checkbox"], .timeline-footer input[type="radio"] { width: auto; }
+    .timeline-footer select { width: auto; min-width: 170px; }
+    .timeline-footer .spacer { flex: 1; }
+
+    .timeline-footer-note {
+      font-size: 12px;
+      color: var(--text-muted);
+      width: 100%;
+    }
+
+    .timeline-footer-note.danger { color: var(--danger); }
+
+    .timeline-empty {
+      padding: 48px 24px;
+      text-align: center;
+      color: var(--text-secondary);
+      display: grid;
+      gap: 8px;
+      justify-items: center;
+    }
+
+    .fork-banner {
+      display: none;
+      font-size: 12px;
+      color: var(--fork);
+    }
+
+    .fork-banner.visible { display: inline; }
+
+    @media (max-width: 820px) {
+      .timeline-modal { width: 100vw; height: 100vh; border-radius: 0; }
+      .timeline-main { grid-template-columns: 1fr; grid-template-rows: 170px 1fr; }
+      .timeline-steps { border-right: none; border-bottom: 1px solid var(--border); }
+      .timeline-position { min-width: 0; }
+      .timeline-footer { padding: 10px 16px; }
+    }
+
     /* Stats Tab */
     .stats-layout {
       display: flex;
@@ -1493,6 +1890,7 @@
                 <div>
                   <div style="font-weight:600;">Live Chat</div>
                   <div class="muted" id="conversation-meta">Ready</div>
+                  <button class="timeline-link fork-banner" id="fork-banner" type="button"></button>
                 </div>
               </div>
             </div>
@@ -1501,6 +1899,8 @@
                 title="Toggle plan mode (read-only planning)">📋 Plan Mode</button>
               <select id="agent-selector" class="control-compact" style="width:auto; min-width:160px;"></select>
               <select id="model-selector" class="control-compact" style="width:auto; min-width:190px;"></select>
+              <button class="secondary control-compact" id="show-timeline"
+                title="Time travel: scrub through every model request, edit and replay">⏱ Timeline</button>
               <button class="secondary control-compact" id="show-context">Context</button>
             </div>
           </div>
@@ -1808,6 +2208,58 @@
         </div>
         <div class="modal-body">
           <pre id="context-content">(no context)</pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="timeline-modal">
+      <div class="modal timeline-modal" role="dialog" aria-modal="true" aria-labelledby="timeline-heading">
+        <div class="modal-header">
+          <div class="timeline-title">
+            <div style="font-weight:600;" id="timeline-heading">⏱ Time Travel</div>
+            <div class="timeline-header-meta" id="timeline-meta"></div>
+          </div>
+          <button class="secondary" id="close-timeline">Close</button>
+        </div>
+        <div class="timeline-scrubber" id="timeline-scrubber">
+          <div class="timeline-ticks" id="timeline-ticks"></div>
+          <div class="timeline-scrubber-row">
+            <button class="secondary control-compact" id="timeline-prev" title="Previous step (←)">◀</button>
+            <input type="range" id="timeline-range" min="0" max="0" value="0" aria-label="Step">
+            <button class="secondary control-compact" id="timeline-next" title="Next step (→)">▶</button>
+            <span class="timeline-position" id="timeline-position"></span>
+          </div>
+        </div>
+        <div class="timeline-main">
+          <div class="timeline-steps" id="timeline-steps"></div>
+          <div class="timeline-detail">
+            <div class="timeline-tabs" id="timeline-tabs">
+              <button class="timeline-tab active" data-tt-tab="request">Request</button>
+              <button class="timeline-tab" data-tt-tab="response">Response</button>
+              <button class="timeline-tab" data-tt-tab="files">Files</button>
+              <button class="timeline-tab" data-tt-tab="details">Details</button>
+            </div>
+            <div class="timeline-pane" id="timeline-pane"></div>
+          </div>
+        </div>
+        <div class="timeline-footer" id="timeline-footer">
+          <label title="Send the step's input (with your edits) to the model again">
+            <input type="radio" name="tt-mode" value="request" checked> Re-ask model
+          </label>
+          <label title="Keep the step's response (with your edits) and run its tool calls">
+            <input type="radio" name="tt-mode" value="response"> Keep response, re-run tools
+          </label>
+          <label>Model <select id="timeline-model"></select></label>
+          <label title="Put files the agent changed at or after this step back the way they were">
+            <input type="checkbox" id="timeline-restore"> Restore files
+          </label>
+          <label id="timeline-force-label" hidden>
+            <input type="checkbox" id="timeline-force"> Overwrite outside changes
+          </label>
+          <span class="spacer"></span>
+          <button class="secondary" id="timeline-fork">Fork</button>
+          <button class="primary" id="timeline-replay">Fork &amp; Replay</button>
+          <div class="timeline-footer-note" id="timeline-footer-note"></div>
         </div>
       </div>
     </div>
