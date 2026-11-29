@@ -123,10 +123,14 @@ struct AnthropicRequest {
     model: String,
     max_tokens: u32,
     temperature: f32,
-    messages: Vec<Message>,
+    /// Messages are serialized up front so a `cache_control` breakpoint can be
+    /// attached to the newest content block without touching the shared
+    /// provider-neutral `ContentBlock` type.
+    messages: Vec<Value>,
     tools: Option<Vec<ToolDefinition>>,
     stream: Option<bool>,
-    system: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<Vec<SystemBlock>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_budget: Option<u32>,
 }
@@ -136,11 +140,34 @@ struct ToolDefinition {
     name: String,
     description: String,
     input_schema: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
 }
+
+#[derive(Debug, Serialize)]
+struct SystemBlock {
+    #[serde(rename = "type")]
+    block_type: &'static str,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+/// Prompt-caching breakpoint marker (`{"type": "ephemeral"}`).
+#[derive(Debug, Clone, Copy, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    cache_type: &'static str,
+}
+
+const EPHEMERAL: CacheControl = CacheControl {
+    cache_type: "ephemeral",
+};
 
 #[derive(Debug, Deserialize)]
 pub struct AnthropicResponse {
     pub content: Vec<ContentBlock>,
+    #[serde(default, deserialize_with = "deserialize_usage")]
     pub usage: Option<Usage>,
 }
 
@@ -150,6 +177,15 @@ pub struct StreamEvent {
     pub event_type: String,
     pub delta: Option<StreamDelta>,
     pub content_block: Option<ContentBlock>,
+    #[serde(default, deserialize_with = "deserialize_usage")]
+    pub usage: Option<Usage>,
+    /// Present on `message_start`; carries the input-side usage.
+    pub message: Option<StreamMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamMessage {
+    #[serde(default, deserialize_with = "deserialize_usage")]
     pub usage: Option<Usage>,
 }
 
@@ -167,6 +203,46 @@ pub struct StreamDelta {
 pub struct Usage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+}
+
+/// Usage as Anthropic reports it. With prompt caching, `input_tokens` only
+/// counts the uncached tail of the prompt, so cache reads and writes are
+/// folded back in to keep `Usage::input_tokens` meaning "prompt tokens"
+/// (as it does for the other providers).
+#[derive(Debug, Deserialize)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: u32,
+    #[serde(default)]
+    output_tokens: u32,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u32>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u32>,
+}
+
+impl From<AnthropicUsage> for Usage {
+    fn from(usage: AnthropicUsage) -> Self {
+        let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
+        let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+        if cache_write > 0 || cache_read > 0 {
+            debug!(
+                "Prompt cache - read: {}, written: {}, uncached input: {}",
+                cache_read, cache_write, usage.input_tokens
+            );
+        }
+        Usage {
+            input_tokens: usage.input_tokens + cache_write + cache_read,
+            output_tokens: usage.output_tokens,
+        }
+    }
+}
+
+fn deserialize_usage<'de, D>(deserializer: D) -> std::result::Result<Option<Usage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<AnthropicUsage>::deserialize(deserializer)?.map(Usage::from))
 }
 
 pub struct AnthropicClient {
@@ -434,16 +510,41 @@ fn build_request(
     effort: EffortLevel,
     stream: bool,
 ) -> AnthropicRequest {
+    // Prompt caching: the prefix renders as tools -> system -> messages, and
+    // each breakpoint caches everything before it. We mark the end of the
+    // tool list, the end of the system prompt, and the newest message, which
+    // is 3 of the 4 breakpoints the API allows. On the next turn of an agent
+    // loop the previous newest-message breakpoint is still within the API's
+    // lookback window, so the whole earlier conversation is read from cache.
     let tool_definitions = (!tools.is_empty()).then(|| {
+        let last = tools.len() - 1;
         tools
             .iter()
-            .map(|t| ToolDefinition {
+            .enumerate()
+            .map(|(i, t)| ToolDefinition {
                 name: t.name.clone(),
                 description: t.description.clone(),
                 input_schema: t.input_schema.clone(),
+                cache_control: (i == last).then_some(EPHEMERAL),
             })
             .collect()
     });
+
+    let system = system_prompt.filter(|s| !s.trim().is_empty()).map(|text| {
+        vec![SystemBlock {
+            block_type: "text",
+            text: text.clone(),
+            cache_control: Some(EPHEMERAL),
+        }]
+    });
+
+    let mut messages: Vec<Value> = messages
+        .iter()
+        .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+        .collect();
+    if let Some(last) = messages.last_mut() {
+        mark_cache_breakpoint(last);
+    }
 
     AnthropicRequest {
         model: model.to_string(),
@@ -452,8 +553,35 @@ fn build_request(
         messages,
         tools: tool_definitions,
         stream: Some(stream),
-        system: system_prompt.cloned(),
+        system,
         reasoning_budget: effort.anthropic_reasoning_budget(),
+    }
+}
+
+/// Puts `cache_control` on the last content block of a serialized message
+/// that can carry one. Empty text blocks are rejected by the API when they
+/// carry `cache_control`, so they are skipped.
+fn mark_cache_breakpoint(message: &mut Value) {
+    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let target =
+        blocks
+            .iter_mut()
+            .rev()
+            .find(|block| match block.get("type").and_then(Value::as_str) {
+                Some("text") => block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.is_empty()),
+                Some("thinking") | Some("redacted_thinking") | None => false,
+                Some(_) => true,
+            });
+    if let Some(Value::Object(block)) = target {
+        block.insert(
+            "cache_control".to_string(),
+            serde_json::json!({ "type": "ephemeral" }),
+        );
     }
 }
 
@@ -578,8 +706,18 @@ impl StreamState {
             }
         }
 
-        if let Some(usage) = event.usage {
-            self.usage = Some(usage);
+        // message_start carries the input side (including cache reads and
+        // writes); message_delta carries the final output count and, on
+        // newer API versions, the input side again. Keep the larger of each.
+        let start_usage = event.message.and_then(|m| m.usage);
+        for usage in [start_usage, event.usage].into_iter().flatten() {
+            self.usage = Some(match self.usage.take() {
+                Some(prev) => Usage {
+                    input_tokens: prev.input_tokens.max(usage.input_tokens),
+                    output_tokens: prev.output_tokens.max(usage.output_tokens),
+                },
+                None => usage,
+            });
         }
     }
 }
@@ -1101,5 +1239,111 @@ mod tests {
 
         assert_eq!(chunks.lock().unwrap().join(""), "json fallback");
         assert_eq!(response.content[0].text.as_deref(), Some("json fallback"));
+    }
+
+    fn request_json(messages: Vec<Message>, tools: &[Tool], system: Option<&String>) -> Value {
+        let request = build_request(
+            "claude-test",
+            messages,
+            tools,
+            1024,
+            0.0,
+            system,
+            EffortLevel::Medium,
+            false,
+        );
+        serde_json::to_value(&request).unwrap()
+    }
+
+    #[test]
+    fn request_marks_tools_system_and_newest_message_as_cache_breakpoints() {
+        let mut second = sample_tool();
+        second.name = "second_tool".to_string();
+        let system = "You are helpful".to_string();
+        let messages = vec![
+            Message {
+                role: "user".to_string(),
+                content: vec![ContentBlock::text("first".to_string())],
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: vec![ContentBlock::text("reply".to_string())],
+            },
+            Message {
+                role: "user".to_string(),
+                content: vec![
+                    ContentBlock::tool_result("t1".to_string(), "a".to_string(), None),
+                    ContentBlock::tool_result("t2".to_string(), "b".to_string(), None),
+                ],
+            },
+        ];
+        let body = request_json(messages, &[sample_tool(), second], Some(&system));
+        let ephemeral = json!({ "type": "ephemeral" });
+
+        let tools = body["tools"].as_array().unwrap();
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(tools[1]["cache_control"], ephemeral);
+
+        assert_eq!(
+            body["system"],
+            json!([{ "type": "text", "text": "You are helpful", "cache_control": ephemeral }])
+        );
+
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages[0]["content"][0].get("cache_control").is_none());
+        assert!(messages[1]["content"][0].get("cache_control").is_none());
+        assert!(messages[2]["content"][0].get("cache_control").is_none());
+        assert_eq!(messages[2]["content"][1]["cache_control"], ephemeral);
+    }
+
+    #[test]
+    fn breakpoint_skips_trailing_empty_text_and_empty_system_is_omitted() {
+        let messages = vec![Message {
+            role: "user".to_string(),
+            content: vec![
+                ContentBlock::text("question".to_string()),
+                ContentBlock::text(String::new()),
+            ],
+        }];
+        let empty = "   ".to_string();
+        let body = request_json(messages, &[], Some(&empty));
+        assert!(body.get("system").is_none());
+        assert!(body["tools"].is_null());
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["cache_control"], json!({ "type": "ephemeral" }));
+        assert!(content[1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn usage_folds_cache_tokens_into_input() {
+        let response: AnthropicResponse = serde_json::from_str(
+            r#"{ "content": [], "usage": {
+                "input_tokens": 5, "output_tokens": 9,
+                "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000
+            } }"#,
+        )
+        .unwrap();
+        let usage = response.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (2105, 9));
+    }
+
+    #[test]
+    fn stream_merges_message_start_and_delta_usage() {
+        let mut state = StreamState::default();
+        let noop = |_: String| {};
+        let start: StreamEvent = serde_json::from_str(
+            r#"{ "type": "message_start", "message": { "usage": {
+                "input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": 500
+            } } }"#,
+        )
+        .unwrap();
+        let delta: StreamEvent = serde_json::from_str(
+            r#"{ "type": "message_delta", "usage": { "output_tokens": 42 } }"#,
+        )
+        .unwrap();
+        state.handle(start, &noop);
+        state.handle(delta, &noop);
+        let usage = state.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (503, 42));
     }
 }

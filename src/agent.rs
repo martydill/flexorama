@@ -954,14 +954,21 @@ impl Agent {
 
             // Get available tools
 
+            // Tools live in a HashMap, whose iteration order is randomized and
+            // can change whenever tools are added or removed. Sort by name so
+            // the tool list (the very start of the prompt prefix) is
+            // byte-identical across requests; otherwise prompt caching (explicit
+            // on Anthropic, automatic on OpenAI/Gemini) misses every time.
             let available_tools: Vec<Tool> = {
                 let tools = self.tools.read().await;
                 let registry = self.tool_registry.read().await;
-                tools
+                let mut available: Vec<Tool> = tools
                     .values()
                     .filter(|tool| !self.plan_mode || registry.is_readonly(&tool.name))
                     .cloned()
-                    .collect()
+                    .collect();
+                available.sort_by(|a, b| a.name.cmp(&b.name));
+                available
             };
 
             // Call Anthropic API with streaming if callback provided
