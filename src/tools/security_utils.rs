@@ -205,16 +205,10 @@ mod tests {
         manager.set_permission_handler(Some(handler(Some(2))));
 
         let path = path_in_temp("denied.txt");
-        let result = check_file_security(
-            "Write",
-            &path,
-            "call-5".to_string(),
-            &mut manager,
-            false,
-        )
-        .await
-        .unwrap()
-        .expect("denied operations return an error result");
+        let result = check_file_security("Write", &path, "call-5".to_string(), &mut manager, false)
+            .await
+            .unwrap()
+            .expect("denied operations return an error result");
 
         assert!(result.is_error);
         assert_eq!(result.tool_use_id, "call-5");

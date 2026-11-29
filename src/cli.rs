@@ -70,7 +70,11 @@ pub struct Cli {
     pub continue_session: bool,
 
     /// Resume a specific conversation by ID
-    #[arg(long = "resume", value_name = "ID", conflicts_with = "continue_session")]
+    #[arg(
+        long = "resume",
+        value_name = "ID",
+        conflicts_with = "continue_session"
+    )]
     pub resume_conversation: Option<String>,
 
     /// Run the interactive setup wizard

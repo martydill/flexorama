@@ -169,10 +169,7 @@ mod tests {
     #[test]
     fn common_prefix_of_strings() {
         assert_eq!(find_common_prefix(&[]), "");
-        assert_eq!(
-            find_common_prefix(&["alpha".to_string()]),
-            "alpha"
-        );
+        assert_eq!(find_common_prefix(&["alpha".to_string()]), "alpha");
         assert_eq!(
             find_common_prefix(&["alpha.txt".to_string(), "alphabet.md".to_string()]),
             "alpha"
@@ -198,16 +195,8 @@ mod tests {
     #[test]
     fn file_completion_joins_multiple_matches_on_common_prefix() {
         let (_temp, dir_name) = temp_completion_dir();
-        std::fs::write(
-            std::path::Path::new(&dir_name).join("alpha.txt"),
-            "a",
-        )
-        .unwrap();
-        std::fs::write(
-            std::path::Path::new(&dir_name).join("alphabet.md"),
-            "b",
-        )
-        .unwrap();
+        std::fs::write(std::path::Path::new(&dir_name).join("alpha.txt"), "a").unwrap();
+        std::fs::write(std::path::Path::new(&dir_name).join("alphabet.md"), "b").unwrap();
 
         assert_eq!(
             complete_file_path(&format!("{dir_name}/al")),
@@ -236,7 +225,11 @@ mod tests {
         );
         // Completing within the temp dir finds the directory with a slash
         let (parent_temp, parent_name) = temp_completion_dir();
-        std::fs::rename(temp.path().join("subdir"), parent_temp.path().join("moved_dir")).unwrap();
+        std::fs::rename(
+            temp.path().join("subdir"),
+            parent_temp.path().join("moved_dir"),
+        )
+        .unwrap();
 
         assert_eq!(
             complete_file_path(&format!("{parent_name}/moved")),
@@ -291,10 +284,7 @@ mod tests {
         let cursor = input.find(" for").unwrap();
         let completed = get_completion(&input, cursor).expect("completion");
 
-        assert_eq!(
-            completed,
-            format!("see @{dir_name}/report.md for details")
-        );
+        assert_eq!(completed, format!("see @{dir_name}/report.md for details"));
 
         drop(temp);
     }
@@ -302,10 +292,7 @@ mod tests {
     #[test]
     fn tab_completion_reports_completion_or_none() {
         // Command completion needs no filesystem access
-        assert_eq!(
-            handle_tab_completion("/cl", 3),
-            Some("/clear".to_string())
-        );
+        assert_eq!(handle_tab_completion("/cl", 3), Some("/clear".to_string()));
         assert_eq!(handle_tab_completion("@definitely-no-match-xyz", 23), None);
     }
 }

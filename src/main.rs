@@ -107,12 +107,7 @@ async fn main() -> Result<()> {
                 config.provider
             );
         } else {
-            app_println!(
-                "{} {} via {}",
-                cwd_display.dimmed(),
-                model,
-                config.provider
-            );
+            app_println!("{} {} via {}", cwd_display.dimmed(), model, config.provider);
         }
     }
 
@@ -352,11 +347,7 @@ async fn main() -> Result<()> {
         // Resume specific conversation by ID
         match agent.resume_conversation(conversation_id).await {
             Ok(()) => {
-                app_println!(
-                    "{} Resumed conversation: {}",
-                    "✓".green(),
-                    conversation_id
-                );
+                app_println!("{} Resumed conversation: {}", "✓".green(), conversation_id);
                 true
             }
             Err(e) => {
@@ -506,7 +497,8 @@ async fn run_message_with_formatting(
     let cancellation_flag = Arc::new(AtomicBool::new(false));
 
     if stream {
-        let (streaming_state, stream_callback, spinner) = create_streaming_renderer(formatter, None);
+        let (streaming_state, stream_callback, spinner) =
+            create_streaming_renderer(formatter, None);
         let response = agent
             .process_message_with_stream(
                 message,

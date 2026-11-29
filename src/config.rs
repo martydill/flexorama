@@ -41,7 +41,10 @@ impl std::str::FromStr for EffortLevel {
             "low" => Ok(EffortLevel::Low),
             "medium" => Ok(EffortLevel::Medium),
             "high" => Ok(EffortLevel::High),
-            _ => Err(format!("Invalid effort level '{}'. Valid values: low, medium, high", s)),
+            _ => Err(format!(
+                "Invalid effort level '{}'. Valid values: low, medium, high",
+                s
+            )),
         }
     }
 }
@@ -359,7 +362,9 @@ pub fn provider_models(provider: Provider) -> &'static [&'static str] {
             "gpt-4o",
             "gpt-4o-mini",
         ],
-        Provider::Zai => &["glm-5.3", "glm-5.2", "glm-5.1", "glm-5", "glm-4.7", "glm-4.6", "glm-4.5"],
+        Provider::Zai => &[
+            "glm-5.3", "glm-5.2", "glm-5.1", "glm-5", "glm-4.7", "glm-4.6", "glm-4.5",
+        ],
         Provider::Ollama => &[
             "qwen3:8b",
             "gpt-oss:20b",
@@ -396,11 +401,17 @@ pub async fn fetch_openrouter_models(api_key: &str, base_url: &str) -> Vec<Strin
 
     match client.fetch_models().await {
         Ok(models) => {
-            info!("Successfully fetched {} models from OpenRouter", models.len());
+            info!(
+                "Successfully fetched {} models from OpenRouter",
+                models.len()
+            );
             models
         }
         Err(e) => {
-            info!("Failed to fetch OpenRouter models: {}. Using fallback models.", e);
+            info!(
+                "Failed to fetch OpenRouter models: {}. Using fallback models.",
+                e
+            );
             OpenRouterClient::fallback_models()
                 .iter()
                 .map(|s| s.to_string())
@@ -664,7 +675,10 @@ mod tests {
     #[test]
     fn effort_level_anthropic_reasoning_budget() {
         assert_eq!(EffortLevel::Low.anthropic_reasoning_budget(), None);
-        assert_eq!(EffortLevel::Medium.anthropic_reasoning_budget(), Some(10_000));
+        assert_eq!(
+            EffortLevel::Medium.anthropic_reasoning_budget(),
+            Some(10_000)
+        );
         assert_eq!(EffortLevel::High.anthropic_reasoning_budget(), Some(50_000));
     }
 
@@ -795,7 +809,10 @@ mod tests {
         config.set_provider(Provider::Mistral);
 
         assert_eq!(config.provider, Provider::Mistral);
-        assert_eq!(config.base_url, provider_default_base_url(Provider::Mistral));
+        assert_eq!(
+            config.base_url,
+            provider_default_base_url(Provider::Mistral)
+        );
         assert_eq!(
             config.default_model,
             provider_default_model(Provider::Mistral)
@@ -816,7 +833,10 @@ mod tests {
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(!contents.contains("sk-secret"), "api key leaked to disk");
-        assert!(!contents.contains("api_key"), "api key field present on disk");
+        assert!(
+            !contents.contains("api_key"),
+            "api key field present on disk"
+        );
         assert!(contents.contains("default_system_prompt"));
         assert!(contents.contains("max_tokens"));
     }
@@ -860,10 +880,7 @@ mod tests {
         saved.max_tokens = 1234;
         saved.temperature = 0.3;
         saved.effort = EffortLevel::High;
-        saved
-            .skills
-            .active_skills
-            .push("code-review".to_string());
+        saved.skills.active_skills.push("code-review".to_string());
         saved.save(Some(path.to_str().unwrap())).await.unwrap();
 
         set_env("MISTRAL_API_KEY", "test-mistral-key");
@@ -988,13 +1005,15 @@ mod tests {
 
     #[test]
     fn mcp_oauth_config_deserializes_with_defaults() {
-        let config: McpOAuthConfig = toml::from_str(
-            "client_id = \"client\"\ntoken_url = \"https://example.test/token\"",
-        )
-        .unwrap();
+        let config: McpOAuthConfig =
+            toml::from_str("client_id = \"client\"\ntoken_url = \"https://example.test/token\"")
+                .unwrap();
 
         assert_eq!(config.client_id, "client");
-        assert_eq!(config.token_url.as_deref(), Some("https://example.test/token"));
+        assert_eq!(
+            config.token_url.as_deref(),
+            Some("https://example.test/token")
+        );
         assert_eq!(config.grant_type, McpOAuthGrantType::AuthorizationCode);
         assert_eq!(config.client_auth, McpOAuthClientAuth::Body);
         assert!(config.client_secret.is_none());
@@ -1002,10 +1021,8 @@ mod tests {
 
     #[test]
     fn mcp_auth_config_tags_oauth_variant() {
-        let config: McpAuthConfig = toml::from_str(
-            "type = \"oauth\"\nclient_id = \"client\"",
-        )
-        .unwrap();
+        let config: McpAuthConfig =
+            toml::from_str("type = \"oauth\"\nclient_id = \"client\"").unwrap();
 
         match config {
             McpAuthConfig::OAuth(oauth) => assert_eq!(oauth.client_id, "client"),

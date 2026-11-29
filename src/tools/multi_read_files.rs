@@ -15,11 +15,10 @@ pub async fn multi_read_files(call: &ToolCall) -> Result<ToolResult> {
 
     // Extract the paths from the JSON array
     let paths_vec: Vec<String> = match paths.as_array() {
-        Some(arr) => {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        }
+        Some(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
         None => {
             return Ok(ToolResult {
                 tool_use_id,

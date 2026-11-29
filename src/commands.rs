@@ -90,11 +90,17 @@ pub async fn handle_export_command(agent: &mut Agent) -> Result<()> {
     markdown.push_str(&format!("**Exported:** {}\\n", Utc::now().to_rfc3339()));
     markdown.push_str(&format!(
         "**Created:** {}\\n",
-        conversation.created_at.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
+        conversation
+            .created_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
     ));
     markdown.push_str(&format!(
         "**Updated:** {}\\n",
-        conversation.updated_at.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
+        conversation
+            .updated_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
     ));
     markdown.push_str(&format!("**Model:** {}\\n", conversation.model));
     if let Some(ref subagent) = conversation.subagent {
@@ -129,7 +135,10 @@ pub async fn handle_export_command(agent: &mut Agent) -> Result<()> {
                 match serde_json::from_str::<serde_json::Value>(&tc.tool_arguments) {
                     Ok(json) => {
                         markdown.push_str("```json\\n");
-                        markdown.push_str(&serde_json::to_string_pretty(&json).unwrap_or_else(|_| tc.tool_arguments.clone()));
+                        markdown.push_str(
+                            &serde_json::to_string_pretty(&json)
+                                .unwrap_or_else(|_| tc.tool_arguments.clone()),
+                        );
                         markdown.push_str("\\n```\\n\\n");
                     }
                     Err(_) => {
@@ -138,7 +147,11 @@ pub async fn handle_export_command(agent: &mut Agent) -> Result<()> {
                 }
             }
             TimelineEntry::ToolResult(tc) => {
-                let result_header = if tc.is_error { "❌ Error" } else { "✅ Result" };
+                let result_header = if tc.is_error {
+                    "❌ Error"
+                } else {
+                    "✅ Result"
+                };
                 markdown.push_str(&format!("#### {}\\n\\n", result_header));
                 if let Some(ref content) = tc.result_content {
                     markdown.push_str("```\\n");
@@ -185,11 +198,7 @@ pub async fn handle_export_command(agent: &mut Agent) -> Result<()> {
         }
     });
 
-    app_println!(
-        "{} Opening in editor: {}",
-        "→".blue(),
-        editor.cyan()
-    );
+    app_println!("{} Opening in editor: {}", "→".blue(), editor.cyan());
 
     let editor_result = tokio::process::Command::new(&editor)
         .arg(&file_path)
@@ -197,19 +206,10 @@ pub async fn handle_export_command(agent: &mut Agent) -> Result<()> {
 
     match editor_result {
         Ok(_child) => {
-            app_println!(
-                "{} File opened in {}",
-                "✓".green(),
-                editor
-            );
+            app_println!("{} File opened in {}", "✓".green(), editor);
         }
         Err(e) => {
-            app_eprintln!(
-                "{} Failed to open editor {}: {}",
-                "✗".red(),
-                editor,
-                e
-            );
+            app_eprintln!("{} Failed to open editor {}: {}", "✗".red(), editor, e);
             app_println!(
                 "{} Try setting the EDITOR environment variable",
                 "💡".yellow()
@@ -957,13 +957,15 @@ pub fn handle_hooks_command(args: &[&str]) -> Result<()> {
                 } else {
                     "–".dimmed().to_string()
                 };
-                app_println!("  {} {} {}", status, label, path.display().to_string().dimmed());
+                app_println!(
+                    "  {} {} {}",
+                    status,
+                    label,
+                    path.display().to_string().dimmed()
+                );
             }
             app_println!();
-            app_println!(
-                "{}",
-                "Legend: ✓ = exists, – = not found".dimmed()
-            );
+            app_println!("{}", "Legend: ✓ = exists, – = not found".dimmed());
             app_println!();
         }
         "trust" => {
@@ -1066,7 +1068,11 @@ pub async fn handle_slash_command(
                 // Show first 10 models to avoid overwhelming output
                 if !available.is_empty() {
                     let display_count = available.len().min(10);
-                    app_println!("  Available (showing first {} of {}):", display_count, available.len());
+                    app_println!(
+                        "  Available (showing first {} of {}):",
+                        display_count,
+                        available.len()
+                    );
                     for model in &available[..display_count] {
                         app_println!("    - {}", model);
                     }
@@ -1074,7 +1080,9 @@ pub async fn handle_slash_command(
                         app_println!("    ... and {} more (use '/model list' to see all or '/model filter <term>' to search)", available.len() - 10);
                     }
                 }
-                app_println!("  Usage: /model <name> | /model list | /model pick | /model filter <term>");
+                app_println!(
+                    "  Usage: /model <name> | /model list | /model pick | /model filter <term>"
+                );
                 return Ok(true);
             }
 
@@ -1086,10 +1094,18 @@ pub async fn handle_slash_command(
                         app_println!("  (no default models configured)");
                     } else {
                         // Check if there's a filter term after "list"
-                        let filter_term = if parts.len() > 2 { Some(parts[2..].join(" ").to_lowercase()) } else { None };
+                        let filter_term = if parts.len() > 2 {
+                            Some(parts[2..].join(" ").to_lowercase())
+                        } else {
+                            None
+                        };
 
                         let filtered: Vec<&str> = if let Some(ref term) = filter_term {
-                            available.iter().filter(|m| m.to_lowercase().contains(term)).copied().collect()
+                            available
+                                .iter()
+                                .filter(|m| m.to_lowercase().contains(term))
+                                .copied()
+                                .collect()
                         } else {
                             available.clone()
                         };
@@ -1121,9 +1137,17 @@ pub async fn handle_slash_command(
                     }
 
                     // Check if there's a filter term after "pick"
-                    let filter_term = if parts.len() > 2 { Some(parts[2..].join(" ").to_lowercase()) } else { None };
+                    let filter_term = if parts.len() > 2 {
+                        Some(parts[2..].join(" ").to_lowercase())
+                    } else {
+                        None
+                    };
                     let filtered: Vec<&str> = if let Some(ref term) = filter_term {
-                        available.iter().filter(|m| m.to_lowercase().contains(term)).copied().collect()
+                        available
+                            .iter()
+                            .filter(|m| m.to_lowercase().contains(term))
+                            .copied()
+                            .collect()
                     } else {
                         available.clone()
                     };
@@ -1144,19 +1168,20 @@ pub async fn handle_slash_command(
                         } else {
                             "Select a model".to_string()
                         };
-                        if let Some(index) = select_index_with_tui(
-                            tui,
-                            &prompt,
-                            &options,
-                            "Model pick cancelled.",
-                        ) {
+                        if let Some(index) =
+                            select_index_with_tui(tui, &prompt, &options, "Model pick cancelled.")
+                        {
                             let new_model = options[index].clone();
                             agent.set_model(new_model.clone()).await?;
                             app_println!("{} Active model set to {}", "✅".green(), new_model);
                         }
                     } else {
                         let selected = Select::new()
-                            .with_prompt(if filter_term.is_some() { "Select a model (filtered)" } else { "Select a model" })
+                            .with_prompt(if filter_term.is_some() {
+                                "Select a model (filtered)"
+                            } else {
+                                "Select a model"
+                            })
                             .items(&filtered)
                             .default(0)
                             .interact_opt()?;
@@ -1181,17 +1206,27 @@ pub async fn handle_slash_command(
                     app_println!("{}", "Available Models (Filtered)".cyan().bold());
                     app_println!("  Provider: {}", provider);
                     app_println!("  Filter: '{}'", filter_term);
-                    let filtered: Vec<&str> = available.iter().filter(|m| m.to_lowercase().contains(&filter_term)).copied().collect();
+                    let filtered: Vec<&str> = available
+                        .iter()
+                        .filter(|m| m.to_lowercase().contains(&filter_term))
+                        .copied()
+                        .collect();
                     if filtered.is_empty() {
                         app_println!("  {} No models match your filter", "💡".yellow());
-                        app_println!("  Try a different search term or use '/model list' to see all models");
+                        app_println!(
+                            "  Try a different search term or use '/model list' to see all models"
+                        );
                     } else {
                         app_println!("  Found {} matching model(s):", filtered.len());
                         for model in &filtered {
                             app_println!("  - {}", model);
                         }
                         app_println!();
-                        app_println!("{} Use '/model pick {}' to interactively select from these models", "💡".blue(), filter_term);
+                        app_println!(
+                            "{} Use '/model pick {}' to interactively select from these models",
+                            "💡".blue(),
+                            filter_term
+                        );
                     }
                 }
                 _ => {
@@ -1273,11 +1308,7 @@ pub async fn handle_slash_command(
             match effort_level {
                 Ok(level) => {
                     agent.set_effort(level).await?;
-                    app_println!(
-                        "{} Reasoning effort set to {}",
-                        "✅".green(),
-                        level
-                    );
+                    app_println!("{} Reasoning effort set to {}", "✅".green(), level);
                 }
                 Err(e) => {
                     app_eprintln!("{} Invalid effort level: {}", "✗".red(), e);
@@ -2936,7 +2967,12 @@ mod tests {
             "SessionStart",
             "PermissionRequest",
         ] {
-            assert!(out.contains(event), "events output missing {}: {}", event, out);
+            assert!(
+                out.contains(event),
+                "events output missing {}: {}",
+                event,
+                out
+            );
         }
     }
 
@@ -2948,7 +2984,11 @@ mod tests {
         });
 
         assert!(out.contains("hooks.json"), "output: {}", out);
-        assert!(out.contains("Global") && out.contains("Project"), "output: {}", out);
+        assert!(
+            out.contains("Global") && out.contains("Project"),
+            "output: {}",
+            out
+        );
     }
 
     #[test]
@@ -2958,7 +2998,11 @@ mod tests {
             handle_hooks_command(&["bogus"]).unwrap();
         });
 
-        assert!(out.contains("Unknown hooks command: bogus"), "output: {}", out);
+        assert!(
+            out.contains("Unknown hooks command: bogus"),
+            "output: {}",
+            out
+        );
     }
 
     #[test]

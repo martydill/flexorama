@@ -238,7 +238,10 @@ impl AnthropicClient {
         self.try_endpoints(|endpoint| {
             let request = &request;
             let cancellation_flag = &cancellation_flag;
-            async move { self.try_endpoint(&endpoint, request, cancellation_flag).await }
+            async move {
+                self.try_endpoint(&endpoint, request, cancellation_flag)
+                    .await
+            }
         })
         .await
     }
@@ -277,7 +280,11 @@ impl AnthropicClient {
         .await
     }
 
-    fn messages_request(&self, endpoint: &str, request: &AnthropicRequest) -> reqwest::RequestBuilder {
+    fn messages_request(
+        &self,
+        endpoint: &str,
+        request: &AnthropicRequest,
+    ) -> reqwest::RequestBuilder {
         debug!("Sending API request to endpoint: {}", endpoint);
         if let Ok(body) = serde_json::to_string_pretty(request) {
             debug!("Request body: {}", body);
@@ -362,7 +369,10 @@ impl AnthropicClient {
             }
             match serde_json::from_str::<StreamEvent>(&event.data) {
                 Ok(event) => state.handle(event, on_content.as_ref()),
-                Err(e) => debug!("Failed to parse SSE event JSON: {} - data: {}", e, event.data),
+                Err(e) => debug!(
+                    "Failed to parse SSE event JSON: {} - data: {}",
+                    e, event.data
+                ),
             }
             ControlFlow::Continue(())
         })
@@ -526,7 +536,10 @@ impl StreamState {
                             }
                         }
                     } else {
-                        debug!("content_block_delta has no text or partial_json: {:?}", delta);
+                        debug!(
+                            "content_block_delta has no text or partial_json: {:?}",
+                            delta
+                        );
                     }
                 }
             }
@@ -542,8 +555,9 @@ impl StreamState {
                     debug!("Finalized tool block: {:?}", tool_block);
                     self.content_blocks.push(tool_block);
                 } else if !self.current_content.is_empty() {
-                    self.content_blocks
-                        .push(ContentBlock::text(std::mem::take(&mut self.current_content)));
+                    self.content_blocks.push(ContentBlock::text(std::mem::take(
+                        &mut self.current_content,
+                    )));
                 }
             }
             "message_stop" => debug!("Stream ended"),
@@ -647,7 +661,8 @@ mod tests {
 
     #[test]
     fn tool_result_block_carries_result_fields() {
-        let block = ContentBlock::tool_result("call-1".to_string(), "file body".to_string(), Some(true));
+        let block =
+            ContentBlock::tool_result("call-1".to_string(), "file body".to_string(), Some(true));
 
         assert_eq!(block.block_type, "tool_result");
         assert_eq!(block.tool_use_id.as_deref(), Some("call-1"));
@@ -732,10 +747,8 @@ mod tests {
 
     #[test]
     fn response_parses_without_usage() {
-        let response: AnthropicResponse = serde_json::from_str(
-            r#"{ "content": [ { "type": "text", "text": "hi" } ] }"#,
-        )
-        .unwrap();
+        let response: AnthropicResponse =
+            serde_json::from_str(r#"{ "content": [ { "type": "text", "text": "hi" } ] }"#).unwrap();
 
         assert!(response.usage.is_none());
     }

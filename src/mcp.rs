@@ -242,17 +242,26 @@ async fn discover_oauth_metadata(
         url.to_string()
     };
 
-    debug!("OAuth discovery: fetching protected resource metadata from {}", protected_resource_url);
+    debug!(
+        "OAuth discovery: fetching protected resource metadata from {}",
+        protected_resource_url
+    );
 
     let mut authorization_server_issuer: Option<String> = None;
 
     match client.get(&protected_resource_url).send().await {
         Ok(response) if response.status().is_success() => {
             if let Ok(body) = response.text().await {
-                debug!("OAuth discovery: protected resource response: {}", truncate_for_log(&body, 1000));
+                debug!(
+                    "OAuth discovery: protected resource response: {}",
+                    truncate_for_log(&body, 1000)
+                );
                 if let Ok(value) = serde_json::from_str::<Value>(&body) {
                     // Get authorization_servers array
-                    if let Some(servers) = value.get("authorization_servers").and_then(|v| v.as_array()) {
+                    if let Some(servers) = value
+                        .get("authorization_servers")
+                        .and_then(|v| v.as_array())
+                    {
                         if let Some(first) = servers.first().and_then(|v| v.as_str()) {
                             authorization_server_issuer = Some(first.to_string());
                         }
@@ -261,7 +270,10 @@ async fn discover_oauth_metadata(
             }
         }
         Ok(response) => {
-            debug!("OAuth discovery: protected resource fetch returned {}", response.status());
+            debug!(
+                "OAuth discovery: protected resource fetch returned {}",
+                response.status()
+            );
         }
         Err(e) => {
             debug!("OAuth discovery: protected resource fetch failed: {}", e);
@@ -293,31 +305,47 @@ async fn discover_oauth_metadata(
         url.to_string()
     };
 
-    debug!("OAuth discovery: fetching authorization server metadata from {}", auth_server_metadata_url);
+    debug!(
+        "OAuth discovery: fetching authorization server metadata from {}",
+        auth_server_metadata_url
+    );
 
     match client.get(&auth_server_metadata_url).send().await {
         Ok(response) if response.status().is_success() => {
             if let Ok(body) = response.text().await {
-                debug!("OAuth discovery: authorization server response: {}", truncate_for_log(&body, 1000));
+                debug!(
+                    "OAuth discovery: authorization server response: {}",
+                    truncate_for_log(&body, 1000)
+                );
                 if let Ok(value) = serde_json::from_str::<Value>(&body) {
                     // Extract endpoints
-                    if let Some(endpoint) = value.get("authorization_endpoint").and_then(|v| v.as_str()) {
+                    if let Some(endpoint) =
+                        value.get("authorization_endpoint").and_then(|v| v.as_str())
+                    {
                         result.authorization_endpoint = Some(endpoint.to_string());
                     }
                     if let Some(endpoint) = value.get("token_endpoint").and_then(|v| v.as_str()) {
                         result.token_endpoint = Some(endpoint.to_string());
                     }
-                    if let Some(endpoint) = value.get("registration_endpoint").and_then(|v| v.as_str()) {
+                    if let Some(endpoint) =
+                        value.get("registration_endpoint").and_then(|v| v.as_str())
+                    {
                         result.registration_endpoint = Some(endpoint.to_string());
                     }
                 }
             }
         }
         Ok(response) => {
-            debug!("OAuth discovery: authorization server metadata fetch returned {}", response.status());
+            debug!(
+                "OAuth discovery: authorization server metadata fetch returned {}",
+                response.status()
+            );
         }
         Err(e) => {
-            debug!("OAuth discovery: authorization server metadata fetch failed: {}", e);
+            debug!(
+                "OAuth discovery: authorization server metadata fetch failed: {}",
+                e
+            );
         }
     }
 
@@ -331,7 +359,10 @@ async fn register_oauth_client(
     redirect_uri: &str,
     client: &reqwest::Client,
 ) -> Result<String> {
-    debug!("OAuth registration: registering client at {}", registration_endpoint);
+    debug!(
+        "OAuth registration: registering client at {}",
+        registration_endpoint
+    );
 
     let registration_request = json!({
         "client_name": "Flexorama",
@@ -350,7 +381,11 @@ async fn register_oauth_client(
 
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    debug!("OAuth registration: response status={} body={}", status, truncate_for_log(&body, 1000));
+    debug!(
+        "OAuth registration: response status={} body={}",
+        status,
+        truncate_for_log(&body, 1000)
+    );
 
     if !status.is_success() {
         return Err(anyhow::anyhow!(
@@ -482,10 +517,7 @@ fn resolve_oauth_token_url(server_url: &str, oauth: &McpOAuthConfig) -> Result<S
 }
 
 fn build_oauth_header_value(token_response: &OAuthTokenResponse) -> String {
-    let token_type = token_response
-        .token_type
-        .as_deref()
-        .unwrap_or("Bearer");
+    let token_type = token_response.token_type.as_deref().unwrap_or("Bearer");
     let normalized = if token_type.eq_ignore_ascii_case("bearer") {
         "Bearer"
     } else {
@@ -699,9 +731,9 @@ fn build_authorization_url(
 
 fn warn_if_missing_redirect(url: &str) {
     if let Ok(parsed) = Url::parse(url) {
-        let has_redirect = parsed.query_pairs().any(|(key, _)| {
-            key == "redirect_uri" || key == "redirect_url"
-        });
+        let has_redirect = parsed
+            .query_pairs()
+            .any(|(key, _)| key == "redirect_uri" || key == "redirect_url");
         if !has_redirect {
             warn!("OAuth authorization URL has no redirect_uri parameter.");
         }
@@ -709,7 +741,8 @@ fn warn_if_missing_redirect(url: &str) {
 }
 
 /// Start a local HTTP server to receive OAuth callback and return the authorization code
-async fn start_oauth_callback_server() -> Result<(u16, tokio::sync::oneshot::Receiver<(String, String)>)> {
+async fn start_oauth_callback_server(
+) -> Result<(u16, tokio::sync::oneshot::Receiver<(String, String)>)> {
     // Try to bind to a random available port
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -726,7 +759,10 @@ async fn start_oauth_callback_server() -> Result<(u16, tokio::sync::oneshot::Rec
 
                 // Parse the GET request to extract code and state
                 if let Some(path_line) = request.lines().next() {
-                    if let Some(path) = path_line.strip_prefix("GET ").and_then(|s| s.split(' ').next()) {
+                    if let Some(path) = path_line
+                        .strip_prefix("GET ")
+                        .and_then(|s| s.split(' ').next())
+                    {
                         if let Ok(url) = Url::parse(&format!("http://localhost{}", path)) {
                             let mut code = None;
                             let mut state = None;
@@ -749,7 +785,11 @@ async fn start_oauth_callback_server() -> Result<(u16, tokio::sync::oneshot::Rec
                                     <h1>✓ Authorization Complete</h1>\
                                     <p>You can close this window and return to Flexorama.</p>\
                                     </body></html>";
-                                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+                                let _ = tokio::io::AsyncWriteExt::write_all(
+                                    &mut stream,
+                                    response.as_bytes(),
+                                )
+                                .await;
 
                                 // Send code and state through channel
                                 if let Some(tx) = tx.lock().await.take() {
@@ -757,11 +797,13 @@ async fn start_oauth_callback_server() -> Result<(u16, tokio::sync::oneshot::Rec
                                 }
                             } else {
                                 // Check for error response
-                                let error = url.query_pairs()
+                                let error = url
+                                    .query_pairs()
                                     .find(|(k, _)| k == "error")
                                     .map(|(_, v)| v.to_string())
                                     .unwrap_or_else(|| "unknown_error".to_string());
-                                let error_desc = url.query_pairs()
+                                let error_desc = url
+                                    .query_pairs()
                                     .find(|(k, _)| k == "error_description")
                                     .map(|(_, v)| v.to_string())
                                     .unwrap_or_default();
@@ -777,7 +819,11 @@ async fn start_oauth_callback_server() -> Result<(u16, tokio::sync::oneshot::Rec
                                     </body></html>",
                                     error, error_desc
                                 );
-                                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+                                let _ = tokio::io::AsyncWriteExt::write_all(
+                                    &mut stream,
+                                    response.as_bytes(),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -944,7 +990,10 @@ async fn perform_oauth_authorization_flow(
     )
     .await?;
 
-    info!("Successfully obtained access token for MCP server '{}'", name);
+    info!(
+        "Successfully obtained access token for MCP server '{}'",
+        name
+    );
 
     let header_value = build_oauth_header_value(&token_response);
     let expires_at = token_response
@@ -1022,7 +1071,11 @@ async fn maybe_handle_oauth_required(
         .or_else(|| extract_oauth_url_from_body(body))
         .or_else(|| fallback_url.map(|value| value.to_string()));
     let wants_discovery = www_auth
-        .map(|value| value.to_ascii_lowercase().contains("bearer realm=\"oauth\""))
+        .map(|value| {
+            value
+                .to_ascii_lowercase()
+                .contains("bearer realm=\"oauth\"")
+        })
         .unwrap_or(false);
     // Try full OAuth discovery (RFC 8414) - registration happens later with correct redirect_uri
     let mut discovered_token_url: Option<String> = None;
@@ -1096,16 +1149,14 @@ async fn maybe_handle_oauth_required(
                                             url = Some(endpoint);
                                         }
                                     }
-                                    if let Some(token_ep) = value
-                                        .get("token_endpoint")
-                                        .and_then(|v| v.as_str())
+                                    if let Some(token_ep) =
+                                        value.get("token_endpoint").and_then(|v| v.as_str())
                                     {
                                         discovered_token_url = Some(token_ep.to_string());
                                     }
                                     // Also check for registration_endpoint in legacy discovery
-                                    if let Some(reg_ep) = value
-                                        .get("registration_endpoint")
-                                        .and_then(|v| v.as_str())
+                                    if let Some(reg_ep) =
+                                        value.get("registration_endpoint").and_then(|v| v.as_str())
                                     {
                                         discovered_registration_endpoint = Some(reg_ep.to_string());
                                     }
@@ -1173,14 +1224,21 @@ async fn maybe_handle_oauth_required(
             });
 
         // Check if we need dynamic registration (have registration endpoint but no client_id)
-        let needs_dynamic_registration = resolved_client_id.is_none() && discovered_registration_endpoint.is_some();
+        let needs_dynamic_registration =
+            resolved_client_id.is_none() && discovered_registration_endpoint.is_some();
 
         // If we have client_id (or registration endpoint) and token_url, use the full PKCE flow
-        if (resolved_client_id.is_some() || needs_dynamic_registration) && resolved_token_url.is_some() {
+        if (resolved_client_id.is_some() || needs_dynamic_registration)
+            && resolved_token_url.is_some()
+        {
             info!(
                 "MCP server '{}' requires OAuth. Starting authorization flow{}...",
                 name,
-                if needs_dynamic_registration { " with dynamic client registration" } else { "" }
+                if needs_dynamic_registration {
+                    " with dynamic client registration"
+                } else {
+                    ""
+                }
             );
 
             match perform_oauth_authorization_flow(
@@ -1228,10 +1286,7 @@ async fn maybe_handle_oauth_required(
                 name, url
             );
             warn_if_missing_redirect(&url);
-            warn!(
-                "MCP server '{}' requires OAuth authorization.",
-                name
-            );
+            warn!("MCP server '{}' requires OAuth authorization.", name);
             if resolved_client_id.is_none() && discovered_registration_endpoint.is_none() {
                 warn!(
                     "Could not determine client_id. Please configure OAuth with client_id in your MCP server config."
@@ -1364,7 +1419,9 @@ async fn start_http_sse(
     oauth_audience: Option<&str>,
     oauth_extra_params: Option<&HashMap<String, String>>,
 ) -> Result<HttpSseResult> {
-    let mut request = client.get(url).header("accept", "text/event-stream, application/json");
+    let mut request = client
+        .get(url)
+        .header("accept", "text/event-stream, application/json");
     if let Some(header_value) = auth_header {
         request = request.header("authorization", header_value);
     }
@@ -1373,7 +1430,10 @@ async fn start_http_sse(
         Ok(response) => response,
         Err(e) => {
             warn!("Failed to start MCP SSE stream for {}: {}", name, e);
-            return Ok(HttpSseResult { sse_cancel: None, oauth_token: None });
+            return Ok(HttpSseResult {
+                sse_cancel: None,
+                oauth_token: None,
+            });
         }
     };
 
@@ -1400,7 +1460,10 @@ async fn start_http_sse(
         // If OAuth succeeded, try SSE with token first, but if that fails (405),
         // return the token for use with POST-based HTTP transport
         if let OAuthHandleResult::Token(token_entry) = oauth_result {
-            info!("Obtained OAuth token for {}, trying SSE connection...", name);
+            info!(
+                "Obtained OAuth token for {}, trying SSE connection...",
+                name
+            );
             let retry_request = client
                 .get(url)
                 .header("accept", "text/event-stream, application/json")
@@ -1450,12 +1513,19 @@ async fn start_http_sse(
             "MCP SSE stream for {} returned HTTP {}: {}",
             name, status, body
         );
-        return Ok(HttpSseResult { sse_cancel: None, oauth_token: None });
+        return Ok(HttpSseResult {
+            sse_cancel: None,
+            oauth_token: None,
+        });
     }
 
     // Handle the successful SSE stream
-    let sse_result = handle_sse_stream(response, name, pending_requests, tools, tools_version).await?;
-    Ok(HttpSseResult { sse_cancel: sse_result, oauth_token: None })
+    let sse_result =
+        handle_sse_stream(response, name, pending_requests, tools, tools_version).await?;
+    Ok(HttpSseResult {
+        sse_cancel: sse_result,
+        oauth_token: None,
+    })
 }
 
 fn extract_sse_data(event: &str) -> Option<String> {
@@ -1809,7 +1879,11 @@ impl McpConnection {
         ))
     }
 
-    pub async fn connect_websocket(&mut self, url: &str, auth_header: Option<String>) -> Result<()> {
+    pub async fn connect_websocket(
+        &mut self,
+        url: &str,
+        auth_header: Option<String>,
+    ) -> Result<()> {
         debug!("Connecting to MCP server via WebSocket: {}", url);
 
         let mut request = url.into_client_request()?;
@@ -1870,7 +1944,10 @@ impl McpConnection {
     }
 
     async fn initialize(&mut self) -> Result<()> {
-        info!("Initializing MCP server '{}' (sse_enabled={})...", self.name, self.sse_enabled);
+        info!(
+            "Initializing MCP server '{}' (sse_enabled={})...",
+            self.name, self.sse_enabled
+        );
         let init_request = McpRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(self.next_id()),
@@ -1905,7 +1982,10 @@ impl McpConnection {
             ));
         }
 
-        info!("MCP server '{}' initialized, sending notification...", self.name);
+        info!(
+            "MCP server '{}' initialized, sending notification...",
+            self.name
+        );
         // Send initialized notification
         let initialized = McpRequest {
             jsonrpc: "2.0".to_string(),
@@ -2310,12 +2390,20 @@ impl McpConnection {
             // For Streamable HTTP (used by Notion and others), responses come in the POST
             // response body, not through a separate SSE stream. Always read the response body.
             {
-                info!("Sending HTTP POST to '{}' (non-SSE mode), url={}", self.name, http_url);
+                info!(
+                    "Sending HTTP POST to '{}' (non-SSE mode), url={}",
+                    self.name, http_url
+                );
                 let response = http_request.send().await?;
-                info!("Received HTTP response from '{}': status={}, content-type={:?}",
+                info!(
+                    "Received HTTP response from '{}': status={}, content-type={:?}",
                     self.name,
                     response.status(),
-                    response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()));
+                    response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                );
                 if !response.status().is_success() {
                     let status = response.status();
                     let headers = response.headers().clone();
@@ -2349,7 +2437,10 @@ impl McpConnection {
                     .get("mcp-session-id")
                     .and_then(|v| v.to_str().ok())
                 {
-                    debug!("Received MCP session ID for '{}': {}", self.name, session_id);
+                    debug!(
+                        "Received MCP session ID for '{}': {}",
+                        self.name, session_id
+                    );
                     self.http_session_id = Some(session_id.to_string());
                 }
 
@@ -2369,10 +2460,9 @@ impl McpConnection {
                     let start = std::time::Instant::now();
 
                     while start.elapsed() < timeout_duration {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            stream.next()
-                        ).await {
+                        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                            .await
+                        {
                             Ok(Some(Ok(bytes))) => {
                                 let text = String::from_utf8_lossy(&bytes);
                                 buffer.push_str(&text);
@@ -2399,7 +2489,9 @@ impl McpConnection {
                                                 self.name,
                                                 truncate_for_log(data, 500)
                                             );
-                                            if let Ok(response) = serde_json::from_str::<McpResponse>(data) {
+                                            if let Ok(response) =
+                                                serde_json::from_str::<McpResponse>(data)
+                                            {
                                                 return Ok(response);
                                             }
                                         }
@@ -2444,13 +2536,15 @@ impl McpConnection {
                         self.name,
                         truncate_for_log(&response_json, 500)
                     );
-                    let response: McpResponse = serde_json::from_str(&response_json)
-                        .map_err(|e| anyhow::anyhow!(
-                            "Failed to parse MCP response from '{}': {}. Response: {}",
-                            self.name,
-                            e,
-                            truncate_for_log(&response_json, 200)
-                        ))?;
+                    let response: McpResponse =
+                        serde_json::from_str(&response_json).map_err(|e| {
+                            anyhow::anyhow!(
+                                "Failed to parse MCP response from '{}': {}. Response: {}",
+                                self.name,
+                                e,
+                                truncate_for_log(&response_json, 200)
+                            )
+                        })?;
                     return Ok(response);
                 }
             }
@@ -2542,7 +2636,9 @@ impl McpConnection {
             writer.write_all(b"\n").await?;
             writer.flush().await?;
         } else if let Some(websocket) = &mut self.websocket {
-            websocket.send(Message::Text(notification_json.into())).await?;
+            websocket
+                .send(Message::Text(notification_json.into()))
+                .await?;
         } else {
             return Err(anyhow::anyhow!("No connection available"));
         }
@@ -2835,7 +2931,10 @@ impl McpManager {
         };
 
         let server_url = server_config.url.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("OAuth auth configured but server '{}' has no URL", server_name)
+            anyhow::anyhow!(
+                "OAuth auth configured but server '{}' has no URL",
+                server_name
+            )
         })?;
 
         {
@@ -2847,7 +2946,9 @@ impl McpManager {
             }
         }
 
-        let entry = self.fetch_oauth_token(server_name, server_url, oauth).await?;
+        let entry = self
+            .fetch_oauth_token(server_name, server_url, oauth)
+            .await?;
         let mut cache = self.oauth_tokens.lock().await;
         cache.insert(server_name.to_string(), entry.clone());
         Ok(Some(entry.header_value))
@@ -3224,7 +3325,10 @@ mod tests {
 
         // Check the structure
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        println!("Keys: {:?}", value.as_object().unwrap().keys().collect::<Vec<_>>());
+        println!(
+            "Keys: {:?}",
+            value.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
     }
 
     // Tests for McpRequest serialization
@@ -3257,11 +3361,9 @@ mod tests {
         assert_eq!(serialized["jsonrpc"], "2.0");
         assert_eq!(serialized["id"], "1");
         assert_eq!(serialized["method"], "initialize");
-        assert!(
-            serialized["params"]["capabilities"]["tools"]["listChanged"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(serialized["params"]["capabilities"]["tools"]["listChanged"]
+            .as_bool()
+            .unwrap());
         // Verify camelCase field names
         assert!(serialized["params"]["protocolVersion"].is_string());
         assert!(serialized["params"]["clientInfo"].is_object());
@@ -4110,10 +4212,9 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn stdio_connection_completes_handshake_and_lists_tools() {
-        let connection = connect_fake_server(
-            r#""result":{"content":[{"type":"text","text":"tool ran"}]}"#,
-        )
-        .await;
+        let connection =
+            connect_fake_server(r#""result":{"content":[{"type":"text","text":"tool ran"}]}"#)
+                .await;
 
         let tools = connection.get_tools().await;
         assert_eq!(tools.len(), 1);
@@ -4129,10 +4230,9 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn stdio_connection_calls_tools_over_json_rpc() {
-        let mut connection = connect_fake_server(
-            r#""result":{"content":[{"type":"text","text":"tool ran"}]}"#,
-        )
-        .await;
+        let mut connection =
+            connect_fake_server(r#""result":{"content":[{"type":"text","text":"tool ran"}]}"#)
+                .await;
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -4150,10 +4250,8 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn stdio_connection_surfaces_tool_errors() {
-        let mut connection = connect_fake_server(
-            r#""error":{"code":-32601,"message":"tool not found"}"#,
-        )
-        .await;
+        let mut connection =
+            connect_fake_server(r#""error":{"code":-32601,"message":"tool not found"}"#).await;
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -4198,7 +4296,9 @@ done
                 command: Some("bash".to_string()),
                 args: Some(vec![
                     "-c".to_string(),
-                    fake_mcp_server_script(r#""result":{"content":[{"type":"text","text":"manager ran"}]}"#),
+                    fake_mcp_server_script(
+                        r#""result":{"content":[{"type":"text","text":"manager ran"}]}"#,
+                    ),
                 ]),
                 env: None,
                 url: None,

@@ -120,12 +120,17 @@ pub async fn edit_file(
             content = content.replace(&normalized_old_text, &normalized_new_text);
 
             // Generate diff showing the change
-            let diff_output = format_diff(&absolute_path.display().to_string(), &old_content, &content);
+            let diff_output =
+                format_diff(&absolute_path.display().to_string(), &old_content, &content);
 
             match fs::write(&absolute_path, content).await {
                 Ok(_) => Ok(ToolResult {
                     tool_use_id,
-                    content: format!("Successfully edited file: {}\n\n{}", absolute_path.display(), diff_output),
+                    content: format!(
+                        "Successfully edited file: {}\n\n{}",
+                        absolute_path.display(),
+                        diff_output
+                    ),
                     is_error: false,
                 }),
                 Err(e) => Ok(ToolResult {

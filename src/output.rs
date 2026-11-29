@@ -225,7 +225,10 @@ mod tests {
         write_line("line", false);
         write_line("error line", true);
 
-        assert_eq!(sink.texts(), vec!["plain", "line", "\n", "error line", "\n"]);
+        assert_eq!(
+            sink.texts(),
+            vec!["plain", "line", "\n", "error line", "\n"]
+        );
         assert_eq!(sink.error_flags(), vec![false, false, false, true, true]);
 
         clear_output_sink();
@@ -295,9 +298,19 @@ mod tests {
 
         assert_eq!(
             sink.texts(),
-            vec!["[INFO] info message", "\n", "[WARN] warn message", "\n", "[ERROR] error message", "\n"]
+            vec![
+                "[INFO] info message",
+                "\n",
+                "[WARN] warn message",
+                "\n",
+                "[ERROR] error message",
+                "\n"
+            ]
         );
-        assert_eq!(sink.error_flags(), vec![false, false, true, true, true, true]);
+        assert_eq!(
+            sink.error_flags(),
+            vec![false, false, true, true, true, true]
+        );
 
         clear_output_sink();
     }

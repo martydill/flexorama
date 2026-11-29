@@ -236,7 +236,6 @@ impl InputHistory {
         self.index = None;
         self.temp_input.clone()
     }
-
 }
 
 #[cfg(test)]

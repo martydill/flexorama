@@ -61,7 +61,11 @@ pub async fn write_file(
     match fs::write(&absolute_path, content).await {
         Ok(_) => Ok(ToolResult {
             tool_use_id,
-            content: format!("Successfully wrote to file: {}\n\n{}", absolute_path.display(), diff_output),
+            content: format!(
+                "Successfully wrote to file: {}\n\n{}",
+                absolute_path.display(),
+                diff_output
+            ),
             is_error: false,
         }),
         Err(e) => Ok(ToolResult {

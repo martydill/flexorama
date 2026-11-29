@@ -220,7 +220,10 @@ mod display_tests {
 
     #[test]
     fn logo_is_non_empty_block_art() {
-        assert!(FLEXORAMA_LOGO.contains("█"), "full logo should be block art");
+        assert!(
+            FLEXORAMA_LOGO.contains("█"),
+            "full logo should be block art"
+        );
         assert!(FLEXORAMA_LOGO_MINIMAL.contains("█"));
     }
 

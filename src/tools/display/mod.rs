@@ -31,8 +31,8 @@ mod tests {
     use crate::tools::registry::{
         DisplayContext, DisplayFormat, OutputMode, ToolMetadata, ToolRegistry,
     };
-    use serial_test::serial;
     use serde_json::json;
+    use serial_test::serial;
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
@@ -107,15 +107,16 @@ mod tests {
         let (out, _) = with_sink(|| {
             // A registered output sink means the TUI is active, which forces Pretty.
             let registry = ToolRegistry::with_builtin_tools();
-            let mut display = DisplayFactory::create_display(
-                "Read",
-                &json!({ "path": "/tmp/x.txt" }),
-                &registry,
-            );
+            let mut display =
+                DisplayFactory::create_display("Read", &json!({ "path": "/tmp/x.txt" }), &registry);
             display.complete_success("file body");
         });
 
-        assert!(out.contains("Tool Call:"), "pretty output expected: {}", out);
+        assert!(
+            out.contains("Tool Call:"),
+            "pretty output expected: {}",
+            out
+        );
         assert!(out.contains("SUCCESS"));
         assert!(out.contains("file body"));
     }
@@ -150,7 +151,10 @@ mod tests {
 
         assert!(out.contains("[tool] Read ok"), "output: {}", out);
         assert!(out.contains("line one"));
-        assert!(!out.contains("line two"), "non-edit tools show first line only");
+        assert!(
+            !out.contains("line two"),
+            "non-edit tools show first line only"
+        );
     }
 
     #[test]
@@ -166,8 +170,16 @@ mod tests {
                 display.complete_success("diff line one\ndiff line two");
             });
 
-            assert!(out.contains(&format!("[tool] {tool} ok")), "output: {}", out);
-            assert!(out.contains("diff line one\ndiff line two"), "output: {}", out);
+            assert!(
+                out.contains(&format!("[tool] {tool} ok")),
+                "output: {}",
+                out
+            );
+            assert!(
+                out.contains("diff line one\ndiff line two"),
+                "output: {}",
+                out
+            );
         }
     }
 
