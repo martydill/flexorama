@@ -43,6 +43,7 @@ grep-matcher = "0.1"
 crossterm = "0.29"
 ratatui = "0.30"
 ansi-to-tui = "9.0"
+unicode-width = "0.2"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite", "uuid", "chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde_yaml = "0.9"

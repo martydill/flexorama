@@ -14,7 +14,7 @@ use crossterm::{
 };
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph},
@@ -24,6 +24,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
 
 const MIN_OUTPUT_HEIGHT: usize = 3;
 const INPUT_PREFIX_MAIN: &str = "> ";
@@ -83,7 +84,11 @@ impl TextPosition {
 }
 
 struct OutputBuffer {
-    lines: Vec<String>,
+    /// Styled output lines. The last one is still open for more text.
+    lines: Vec<Line<'static>>,
+    /// The raw (ANSI-coloured) text of the last line. It is re-parsed on every
+    /// write so escape sequences split across writes still come out right.
+    pending: String,
     max_lines: usize,
 }
 
@@ -92,7 +97,7 @@ struct TuiScreen {
 }
 
 pub struct TuiSnapshot {
-    output_lines: Vec<String>,
+    output_lines: Vec<Line<'static>>,
     queued: Vec<String>,
     input_display: String,
     input_raw: String,
@@ -126,8 +131,9 @@ struct TuiOutputSink {
 impl OutputBuffer {
     fn new(max_lines: usize) -> Self {
         Self {
-            lines: vec![String::new()],
-            max_lines,
+            lines: vec![Line::default()],
+            pending: String::new(),
+            max_lines: max_lines.max(1),
         }
     }
 
@@ -136,20 +142,25 @@ impl OutputBuffer {
             return;
         }
 
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut iter = normalized.split('\n').peekable();
+        let normalized = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', TAB_EXPANSION);
+        let mut parts = normalized.split('\n');
 
-        if let Some(first) = iter.next() {
-            if self.lines.is_empty() {
-                self.lines.push(String::new());
-            }
-            if let Some(last) = self.lines.last_mut() {
-                last.push_str(first);
+        if let Some(first) = parts.next() {
+            self.pending.push_str(first);
+            let parsed = parse_ansi_line(&self.pending);
+            match self.lines.last_mut() {
+                Some(last) => *last = parsed,
+                None => self.lines.push(parsed),
             }
         }
 
-        for part in iter {
-            self.lines.push(part.to_string());
+        for part in parts {
+            self.pending.clear();
+            self.pending.push_str(part);
+            self.lines.push(parse_ansi_line(&self.pending));
         }
 
         if self.lines.len() > self.max_lines {
@@ -208,18 +219,13 @@ impl Tui {
     }
 
     pub fn render(&self) -> Result<()> {
-        let (snapshot, full_redraw) = {
+        let snapshot = {
             let mut guard = self.state.lock().expect("tui state lock");
             let formatter = self.formatter.lock().expect("tui formatter lock");
-            let full = guard.output_dirty;
             guard.output_dirty = false;
-            (guard.snapshot(&formatter), full)
+            guard.snapshot(&formatter)
         };
-        if full_redraw {
-            self.render_snapshot(&snapshot)
-        } else {
-            self.render_input_only(&snapshot)
-        }
+        self.render_snapshot(&snapshot)
     }
 
     /// Force a full render (useful for thinking indicator updates)
@@ -234,12 +240,7 @@ impl Tui {
 
     fn render_snapshot(&self, snapshot: &TuiSnapshot) -> Result<()> {
         let mut screen = self.screen.lock().expect("tui screen lock");
-        screen.render_full(snapshot)
-    }
-
-    fn render_input_only(&self, snapshot: &TuiSnapshot) -> Result<()> {
-        let mut screen = self.screen.lock().expect("tui screen lock");
-        screen.render_input_only(snapshot)
+        screen.render_frame(snapshot, None)
     }
 
     pub fn read_input(&self) -> Result<InputResult> {
@@ -316,7 +317,12 @@ impl Tui {
             };
 
             if let Ok(mut screen) = self.screen.lock() {
-                let _ = screen.render_permission_in_output(&snapshot, prompt, selected, &buffer);
+                let view = PermissionView {
+                    prompt,
+                    selected,
+                    buffer: &buffer,
+                };
+                let _ = screen.render_frame(&snapshot, Some(&view));
             }
 
             let event = event::read().ok()?;
@@ -372,144 +378,70 @@ impl Tui {
     /// Select from a list of options with arrow key navigation.
     /// Returns the selected index or None if cancelled.
     pub fn select_option(&self, prompt: &SelectionPrompt) -> Option<usize> {
-        use crossterm::{cursor, execute, terminal as ct};
-        use std::io::Write;
-
         let mut selected = 0usize;
         let mut scroll_offset = 0usize;
-        let mut stdout = std::io::stdout();
 
-        // Get terminal size for calculating visible options
-        let term_height = ct::size().map(|(_, h)| h as usize).unwrap_or(24);
-        let max_visible = term_height.saturating_sub(6).max(3); // Reserve lines for title, footer, etc.
+        // Reserve lines for the title, scroll indicators and footer.
+        let term_height = self.terminal_height().map(usize::from).unwrap_or(24);
+        let max_visible = term_height.saturating_sub(6).max(3);
 
-        let result = 'outer: loop {
-            // Calculate visible range
-            let visible_end = (scroll_offset + max_visible).min(prompt.options.len());
-
-            // Move cursor to start and clear from there
-            let _ = execute!(
-                stdout,
-                cursor::MoveTo(0, 0),
-                ct::Clear(ct::ClearType::FromCursorDown)
-            );
-
-            // Print title
-            println!("\x1b[1;36m{}\x1b[0m", prompt.title); // Bold cyan
-            println!();
-
-            // Print scroll indicator if needed
-            if scroll_offset > 0 {
-                println!("\x1b[90m  ↑ {} more above\x1b[0m", scroll_offset);
+        let result = loop {
+            if let Ok(mut screen) = self.screen.lock() {
+                let _ = screen.render_selection(prompt, selected, scroll_offset, max_visible);
             }
 
-            // Print visible options
-            for idx in scroll_offset..visible_end {
-                if let Some(option) = prompt.options.get(idx) {
-                    if idx == selected {
-                        println!("\x1b[7m> {}\x1b[0m", option); // Reversed
-                    } else {
-                        println!("  {}", option);
-                    }
+            let Ok(Event::Key(key_event)) = event::read() else {
+                continue;
+            };
+            if !matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            match key_event.code {
+                KeyCode::Esc => break None,
+                KeyCode::Char('c') if key_event.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break None
                 }
-            }
-
-            // Print scroll indicator if needed
-            let remaining = prompt.options.len().saturating_sub(visible_end);
-            if remaining > 0 {
-                println!("\x1b[90m  ↓ {} more below\x1b[0m", remaining);
-            }
-
-            // Print footer
-            println!();
-            println!(
-                "\x1b[90m({}/{}) ↑/↓ navigate, Enter select, Esc cancel\x1b[0m",
-                selected + 1,
-                prompt.options.len()
-            );
-
-            let _ = stdout.flush();
-
-            // Wait for key event
-            loop {
-                if let Ok(evt) = event::read() {
-                    if let Event::Key(key_event) = evt {
-                        if !matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                            continue;
-                        }
-                        match key_event.code {
-                            KeyCode::Esc => {
-                                break 'outer None;
-                            }
-                            KeyCode::Char('c')
-                                if key_event.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                break 'outer None;
-                            }
-                            KeyCode::Enter => {
-                                break 'outer Some(selected);
-                            }
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                if selected > 0 {
-                                    selected -= 1;
-                                    if selected < scroll_offset {
-                                        scroll_offset = selected;
-                                    }
-                                }
-                                break;
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                if selected + 1 < prompt.options.len() {
-                                    selected += 1;
-                                    if selected >= scroll_offset + max_visible {
-                                        scroll_offset = selected.saturating_sub(max_visible - 1);
-                                    }
-                                }
-                                break;
-                            }
-                            KeyCode::PageUp => {
-                                selected = selected.saturating_sub(max_visible);
-                                scroll_offset = scroll_offset.saturating_sub(max_visible);
-                                break;
-                            }
-                            KeyCode::PageDown => {
-                                let max_idx = prompt.options.len().saturating_sub(1);
-                                selected = (selected + max_visible).min(max_idx);
-                                scroll_offset = (scroll_offset + max_visible)
-                                    .min(max_idx.saturating_sub(max_visible.saturating_sub(1)));
-                                break;
-                            }
-                            KeyCode::Home => {
-                                selected = 0;
-                                scroll_offset = 0;
-                                break;
-                            }
-                            KeyCode::End => {
-                                selected = prompt.options.len().saturating_sub(1);
-                                scroll_offset = prompt.options.len().saturating_sub(max_visible);
-                                break;
-                            }
-                            _ => {}
+                KeyCode::Enter => break Some(selected),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if selected > 0 {
+                        selected -= 1;
+                        if selected < scroll_offset {
+                            scroll_offset = selected;
                         }
                     }
                 }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if selected + 1 < prompt.options.len() {
+                        selected += 1;
+                        if selected >= scroll_offset + max_visible {
+                            scroll_offset = selected.saturating_sub(max_visible - 1);
+                        }
+                    }
+                }
+                KeyCode::PageUp => {
+                    selected = selected.saturating_sub(max_visible);
+                    scroll_offset = scroll_offset.saturating_sub(max_visible);
+                }
+                KeyCode::PageDown => {
+                    let max_idx = prompt.options.len().saturating_sub(1);
+                    selected = (selected + max_visible).min(max_idx);
+                    scroll_offset = (scroll_offset + max_visible)
+                        .min(max_idx.saturating_sub(max_visible.saturating_sub(1)));
+                }
+                KeyCode::Home => {
+                    selected = 0;
+                    scroll_offset = 0;
+                }
+                KeyCode::End => {
+                    selected = prompt.options.len().saturating_sub(1);
+                    scroll_offset = prompt.options.len().saturating_sub(max_visible);
+                }
+                _ => {}
             }
         };
 
-        // Force a full TUI redraw to restore the screen
-        {
-            // Clear the screen first
-            let _ = execute!(stdout, ct::Clear(ct::ClearType::All), cursor::MoveTo(0, 0));
-
-            let mut guard = self.state.lock().expect("tui state lock");
-            guard.output_dirty = true;
-        }
-
-        // Also reset the terminal's internal buffer state
-        if let Ok(mut screen) = self.screen.lock() {
-            let _ = screen.terminal.clear();
-        }
-
+        // Redraw the normal TUI over the picker.
+        self.state.lock().expect("tui state lock").output_dirty = true;
         let _ = self.render();
 
         result
@@ -571,6 +503,13 @@ impl Tui {
     fn handle_mouse_event(&self, event: crossterm::event::MouseEvent) -> Result<()> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
+        // Read the screen size before locking the state: other paths lock the
+        // screen first and then the state, so holding both here could deadlock.
+        let area = {
+            let screen = self.screen.lock().expect("tui screen lock");
+            let size = screen.terminal.size()?;
+            Rect::new(0, 0, size.width, size.height)
+        };
         let mut guard = self.state.lock().expect("tui state lock");
         let mut changed = false;
 
@@ -585,7 +524,9 @@ impl Tui {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 // Start selection at click position
-                if let Some(pos) = self.screen_to_text_position(event.row, event.column, &guard) {
+                if let Some(pos) =
+                    self.screen_to_text_position(area, event.row, event.column, &guard)
+                {
                     guard.selection_start = Some(pos);
                     guard.selection_end = Some(pos);
                     guard.selection_active = true;
@@ -595,7 +536,8 @@ impl Tui {
             MouseEventKind::Drag(MouseButton::Left) => {
                 // Extend selection while dragging
                 if guard.selection_active {
-                    if let Some(pos) = self.screen_to_text_position(event.row, event.column, &guard)
+                    if let Some(pos) =
+                        self.screen_to_text_position(area, event.row, event.column, &guard)
                     {
                         guard.selection_end = Some(pos);
                         changed = true;
@@ -810,137 +752,61 @@ impl Tui {
         Ok(None)
     }
 
-    /// Convert screen coordinates to text buffer position
+    /// Convert screen coordinates to a position in the output buffer.
     fn screen_to_text_position(
         &self,
+        area: Rect,
         screen_row: u16,
         screen_col: u16,
         guard: &TuiState,
     ) -> Option<TextPosition> {
-        // Get terminal size
-        let screen = self.screen.lock().expect("tui screen lock");
-        let size = screen.terminal.size().ok()?;
-        drop(screen);
-
-        // Reconstruct layout (same logic as render_frame)
-        let formatter = self.formatter.lock().expect("tui formatter lock");
-        let snapshot = guard.snapshot(&formatter);
-        drop(formatter);
-
-        let max_input_height = size.height.saturating_sub(3).max(2);
-        let input_layout = build_input_layout(&snapshot, size.width as usize);
-        let input_height = (input_layout.lines.len() + 2).min(max_input_height as usize) as u16;
-        let max_queue_height = size.height.saturating_sub(3 + input_height);
-        let (queue_height, _) =
-            build_queue_layout(&snapshot, size.width as usize, max_queue_height);
-        let max_todo_height = size
-            .height
-            .saturating_sub(MIN_OUTPUT_HEIGHT as u16 + input_height + queue_height);
-        let (todo_height, _) = build_todo_layout(&snapshot, size.width as usize, max_todo_height);
-        let output_height = size.height.saturating_sub(
-            input_height
-                .saturating_add(queue_height)
-                .saturating_add(todo_height),
-        );
-
-        // Check if click is within output area
-        if screen_row >= output_height {
+        let snapshot = {
+            let formatter = self.formatter.lock().expect("tui formatter lock");
+            guard.snapshot(&formatter)
+        };
+        let layout = compute_frame_layout(&snapshot, area);
+        let output = layout.output;
+        if screen_row < output.y || screen_row >= output.y + output.height || output.width == 0 {
             return None;
         }
 
-        // Map to wrapped line
-        let width = size.width as usize;
-        let output_lines = build_output_lines(&snapshot.output_lines, width);
-        let max_scroll = output_lines.len().saturating_sub(output_height as usize);
-        let scroll_from_bottom = snapshot.output_scroll.min(max_scroll);
-        let scroll = max_scroll.saturating_sub(scroll_from_bottom);
+        let rows = wrap_output(&snapshot.output_lines, output.width as usize);
+        let first = first_visible_row(rows.len(), output.height as usize, snapshot.output_scroll);
+        let row = rows.get(first + (screen_row - output.y) as usize)?;
+        let col = screen_col.saturating_sub(output.x) as usize;
+        let char_offset = row.char_start + col_to_char_offset(&row.line, col);
 
-        let wrapped_line_idx = scroll + (screen_row as usize);
-        if wrapped_line_idx >= output_lines.len() {
-            return None;
-        }
-
-        // Map back to original line
-        let mut wrapped_count = 0;
-        for (line_idx, orig_line) in snapshot.output_lines.iter().enumerate() {
-            let wrapped = wrap_ansi_line(orig_line, width);
-
-            if wrapped_count + wrapped.len() > wrapped_line_idx {
-                let wrap_offset = wrapped_line_idx - wrapped_count;
-                let wrapped_line = &wrapped[wrap_offset];
-
-                // Convert screen column to char offset in wrapped line
-                let char_in_wrapped = screen_col_to_char_offset(wrapped_line, screen_col as usize);
-
-                // Calculate offset in original line
-                let char_offset = (wrap_offset * width) + char_in_wrapped;
-                let line_char_count = strip_ansi_codes(orig_line).chars().count();
-                let clamped_offset = char_offset.min(line_char_count);
-
-                return Some(TextPosition::new(line_idx, clamped_offset));
-            }
-
-            wrapped_count += wrapped.len();
-        }
-
-        None
+        Some(TextPosition::new(
+            row.line_idx,
+            char_offset.min(row.char_end),
+        ))
     }
 
     /// Extract selected text from the output buffer
     fn get_selected_text(&self, guard: &TuiState) -> Option<String> {
-        let start = guard.selection_start?;
-        let end = guard.selection_end?;
+        let (start, end) = guard.selection_start?.min_max(guard.selection_end?);
 
-        // Order the positions
-        let (start, end) = start.min_max(end);
-
-        let mut result = String::new();
-
-        if start.line_idx == end.line_idx {
-            // Selection on single line
-            if let Some(line) = guard.output.lines.get(start.line_idx) {
-                let visible = strip_ansi_codes(line);
-                let chars: Vec<char> = visible.chars().collect();
-                let selected: String = chars
-                    .iter()
-                    .skip(start.char_offset)
-                    .take(end.char_offset + 1 - start.char_offset)
-                    .collect();
-                result.push_str(&selected);
-            }
-        } else {
-            // Multi-line selection
-            for line_idx in start.line_idx..=end.line_idx {
-                if let Some(line) = guard.output.lines.get(line_idx) {
-                    let visible = strip_ansi_codes(line);
-                    let chars: Vec<char> = visible.chars().collect();
-
-                    if line_idx == start.line_idx {
-                        // First line - from start offset to end
-                        let selected: String = chars.iter().skip(start.char_offset).collect();
-                        result.push_str(&selected);
-                    } else if line_idx == end.line_idx {
-                        // Last line - from beginning to end offset
-                        let selected: String = chars.iter().take(end.char_offset + 1).collect();
-                        result.push_str(&selected);
-                    } else {
-                        // Middle lines - entire line
-                        result.push_str(&visible);
-                    }
-
-                    // Add newline between lines (but not after the last line)
-                    if line_idx < end.line_idx {
-                        result.push('\n');
-                    }
-                }
-            }
+        let mut parts = Vec::new();
+        for line_idx in start.line_idx..=end.line_idx {
+            let Some(line) = guard.output.lines.get(line_idx) else {
+                break;
+            };
+            let chars: Vec<char> = line_plain(line).chars().collect();
+            let from = if line_idx == start.line_idx {
+                start.char_offset.min(chars.len())
+            } else {
+                0
+            };
+            let to = if line_idx == end.line_idx {
+                (end.char_offset + 1).min(chars.len())
+            } else {
+                chars.len()
+            };
+            parts.push(chars[from..to.max(from)].iter().collect::<String>());
         }
 
-        if result.is_empty() {
-            None
-        } else {
-            Some(result)
-        }
+        let result = parts.join("\n");
+        (!result.is_empty()).then_some(result)
     }
 }
 
@@ -1000,260 +866,72 @@ impl TuiState {
     }
 }
 
+/// The permission prompt drawn at the bottom of the output pane while it is open.
+struct PermissionView<'a> {
+    prompt: &'a PermissionPrompt,
+    selected: usize,
+    buffer: &'a str,
+}
+
 impl TuiScreen {
-    fn render_full(&mut self, snapshot: &TuiSnapshot) -> Result<()> {
-        self.render_frame(snapshot)
-    }
-
-    fn render_input_only(&mut self, snapshot: &TuiSnapshot) -> Result<()> {
-        self.render_frame(snapshot)
-    }
-
-    fn render_frame(&mut self, snapshot: &TuiSnapshot) -> Result<()> {
+    fn render_frame(
+        &mut self,
+        snapshot: &TuiSnapshot,
+        permission: Option<&PermissionView<'_>>,
+    ) -> Result<()> {
         self.terminal.draw(|frame| {
-            let size = frame.area();
-            let max_input_height = size.height.saturating_sub(MIN_OUTPUT_HEIGHT as u16).max(2);
-            let input_layout = build_input_layout(snapshot, size.width as usize);
-            let input_lines = input_layout.lines.len().max(1);
-            let input_height = (input_lines + 2).min(max_input_height as usize) as u16;
-            let max_queue_height = size
-                .height
-                .saturating_sub(MIN_OUTPUT_HEIGHT as u16 + input_height);
-            let (queue_height, queue_lines) =
-                build_queue_layout(snapshot, size.width as usize, max_queue_height);
+            let layout = compute_frame_layout(snapshot, frame.area());
 
-            // Calculate todo pane height
-            let max_todo_height = size
-                .height
-                .saturating_sub(MIN_OUTPUT_HEIGHT as u16 + input_height + queue_height);
-            let (todo_height, todo_lines) =
-                build_todo_layout(snapshot, size.width as usize, max_todo_height);
-
-            let output_height = size.height.saturating_sub(
-                input_height
-                    .saturating_add(queue_height)
-                    .saturating_add(todo_height),
-            );
-
-            let chunks = if todo_height > 0 && queue_height > 0 {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(queue_height),
-                        Constraint::Length(todo_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
-            } else if todo_height > 0 {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(todo_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
-            } else if queue_height > 0 {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(queue_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
-            } else {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
+            let output_text = match permission {
+                Some(view) => build_output_text_with_prompt(snapshot, layout.output, view),
+                None => build_output_text(snapshot, layout.output),
             };
+            frame.render_widget(Paragraph::new(output_text), layout.output);
 
-            let output_rect = chunks[0];
-
-            let (queue_rect, todo_rect, input_rect) = if queue_height > 0 && todo_height > 0 {
-                (Some(chunks[1]), Some(chunks[2]), chunks[3])
-            } else if todo_height > 0 {
-                (None, Some(chunks[1]), chunks[2])
-            } else if queue_height > 0 {
-                (Some(chunks[1]), None, chunks[2])
-            } else {
-                (None, None, chunks[1])
-            };
-
-            let output_text = build_output_text(snapshot, output_rect);
-            let output_para = Paragraph::new(output_text);
-            frame.render_widget(output_para, output_rect);
-
-            if let Some(queue_rect) = queue_rect {
-                let queue_text = build_queue_text(&queue_lines);
+            if let Some((rect, lines)) = layout.queue {
                 let title = format!("Queued ({})", snapshot.queued.len());
-                let queue_block = Block::default().borders(Borders::NONE).title(title);
-                let queue_para = Paragraph::new(queue_text).block(queue_block);
-                frame.render_widget(queue_para, queue_rect);
+                let para = Paragraph::new(lines).block(Block::default().title(title));
+                frame.render_widget(para, rect);
             }
 
-            if let Some(todo_rect) = todo_rect {
-                let todo_text = build_todo_text(&todo_lines);
+            if let Some((rect, lines)) = layout.todo {
                 let title = format!("Todos ({})", snapshot.todos.len());
-                let todo_block = Block::default().borders(Borders::NONE).title(title);
-                let todo_para = Paragraph::new(todo_text).block(todo_block);
-                frame.render_widget(todo_para, todo_rect);
+                let para = Paragraph::new(lines).block(Block::default().title(title));
+                frame.render_widget(para, rect);
             }
 
             let (input_text, cursor_row_offset, cursor_col) =
-                build_input_text_with_layout(input_rect, &input_layout);
+                build_input_text_with_layout(layout.input, &layout.input_layout);
 
-            // Build title with thinking indicator
             let title = if snapshot.thinking {
                 let spinner_chars = ["▁", "▃", "▄", "▅", "▆", "▇", "█", "▇", "▆", "▅", "▄", "▃"];
-                let spinner = spinner_chars[snapshot.thinking_frame];
-                format!("{} Thinking...", spinner)
+                format!("{} Thinking...", spinner_chars[snapshot.thinking_frame])
             } else {
                 String::new()
             };
-
             let input_block = Block::default()
                 .borders(Borders::TOP | Borders::BOTTOM)
-                .title(title.clone());
-            let input_para = Paragraph::new(input_text).block(input_block);
-            frame.render_widget(input_para, input_rect);
+                .title(title);
+            frame.render_widget(Paragraph::new(input_text).block(input_block), layout.input);
 
-            let cursor_row = input_rect.y + 1 + cursor_row_offset;
-            frame.set_cursor_position((input_rect.x + cursor_col, cursor_row));
+            let cursor_row = layout.input.y + 1 + cursor_row_offset;
+            frame.set_cursor_position((layout.input.x + cursor_col, cursor_row));
         })?;
 
         Ok(())
     }
 
-    fn render_permission_in_output(
+    fn render_selection(
         &mut self,
-        snapshot: &TuiSnapshot,
-        prompt: &PermissionPrompt,
+        prompt: &SelectionPrompt,
         selected: usize,
-        buffer: &str,
+        scroll_offset: usize,
+        max_visible: usize,
     ) -> Result<()> {
         self.terminal.draw(|frame| {
-            let size = frame.area();
-            let max_input_height = size.height.saturating_sub(MIN_OUTPUT_HEIGHT as u16).max(2);
-            let input_layout = build_input_layout(snapshot, size.width as usize);
-            let input_lines = input_layout.lines.len().max(1);
-            let input_height = (input_lines + 2).min(max_input_height as usize) as u16;
-            let max_queue_height = size
-                .height
-                .saturating_sub(MIN_OUTPUT_HEIGHT as u16 + input_height);
-            let (queue_height, queue_lines) =
-                build_queue_layout(snapshot, size.width as usize, max_queue_height);
-
-            // Calculate todo pane height
-            let max_todo_height = size
-                .height
-                .saturating_sub(MIN_OUTPUT_HEIGHT as u16 + input_height + queue_height);
-            let (todo_height, todo_lines) =
-                build_todo_layout(snapshot, size.width as usize, max_todo_height);
-
-            let output_height = size.height.saturating_sub(
-                input_height
-                    .saturating_add(queue_height)
-                    .saturating_add(todo_height),
-            );
-
-            let chunks = if todo_height > 0 && queue_height > 0 {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(queue_height),
-                        Constraint::Length(todo_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
-            } else if todo_height > 0 {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(todo_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
-            } else if queue_height > 0 {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(queue_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
-            } else {
-                Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(output_height),
-                        Constraint::Length(input_height),
-                    ])
-                    .split(size)
-            };
-
-            let output_rect = chunks[0];
-            let (queue_rect, todo_rect, input_rect) = if queue_height > 0 && todo_height > 0 {
-                (Some(chunks[1]), Some(chunks[2]), chunks[3])
-            } else if todo_height > 0 {
-                (None, Some(chunks[1]), chunks[2])
-            } else if queue_height > 0 {
-                (Some(chunks[1]), None, chunks[2])
-            } else {
-                (None, None, chunks[1])
-            };
-
-            let output_text =
-                build_output_text_with_prompt(snapshot, output_rect, prompt, selected, buffer);
-            let output_para = Paragraph::new(output_text);
-            frame.render_widget(output_para, output_rect);
-
-            if let Some(queue_rect) = queue_rect {
-                let queue_text = build_queue_text(&queue_lines);
-                let title = format!("Queued ({})", snapshot.queued.len());
-                let queue_block = Block::default().borders(Borders::NONE).title(title);
-                let queue_para = Paragraph::new(queue_text).block(queue_block);
-                frame.render_widget(queue_para, queue_rect);
-            }
-
-            if let Some(todo_rect) = todo_rect {
-                let todo_text = build_todo_text(&todo_lines);
-                let title = format!("Todos ({})", snapshot.todos.len());
-                let todo_block = Block::default().borders(Borders::NONE).title(title);
-                let todo_para = Paragraph::new(todo_text).block(todo_block);
-                frame.render_widget(todo_para, todo_rect);
-            }
-
-            let (input_text, cursor_row_offset, cursor_col) =
-                build_input_text_with_layout(input_rect, &input_layout);
-
-            // Build title with thinking indicator
-            let title = if snapshot.thinking {
-                let spinner_chars = ["▁", "▃", "▄", "▅", "▆", "▇", "█", "▇", "▆", "▅", "▄", "▃"];
-                let spinner = spinner_chars[snapshot.thinking_frame];
-                format!("{} Thinking...", spinner)
-            } else {
-                String::new()
-            };
-
-            let input_block = Block::default()
-                .borders(Borders::TOP | Borders::BOTTOM)
-                .title(title.clone());
-            let input_para = Paragraph::new(input_text).block(input_block);
-            frame.render_widget(input_para, input_rect);
-
-            let cursor_row = input_rect.y + 1 + cursor_row_offset;
-            frame.set_cursor_position((input_rect.x + cursor_col, cursor_row));
+            let lines = build_selection_lines(prompt, selected, scroll_offset, max_visible);
+            frame.render_widget(Paragraph::new(lines), frame.area());
         })?;
-
         Ok(())
     }
 
@@ -1261,6 +939,7 @@ impl TuiScreen {
         let _ = self.terminal.clear();
     }
 }
+
 impl OutputSink for TuiOutputSink {
     fn write(&self, text: &str, _is_err: bool) {
         let (snapshot, _should_render) = {
@@ -1281,7 +960,7 @@ impl OutputSink for TuiOutputSink {
         };
 
         if let Ok(mut screen) = self.screen.lock() {
-            let _ = screen.render_full(&snapshot);
+            let _ = screen.render_frame(&snapshot, None);
         }
     }
 
@@ -1294,7 +973,7 @@ impl OutputSink for TuiOutputSink {
                 guard.last_render = Instant::now();
                 guard.snapshot(&formatter)
             };
-            let _ = screen.render_full(&snapshot);
+            let _ = screen.render_frame(&snapshot, None);
         }
     }
 }
@@ -1371,221 +1050,449 @@ fn handle_reverse_search_key(guard: &mut TuiState, key_event: KeyEvent) -> Optio
     }
 }
 
-struct InputLayout {
-    lines: Vec<String>,
-    cursor_row: usize,
-    cursor_col: usize,
-}
+// =============================================================================
+// Styled text helpers
+//
+// Output arrives as ANSI-coloured strings (from the formatter and tools). It is
+// converted to ratatui `Line`s once, in `OutputBuffer::push_text`; everything
+// after that point (wrapping, selection, layout) works on styled spans.
+// =============================================================================
 
-/// Strip ANSI escape codes from text
-fn strip_ansi_codes(text: &str) -> String {
-    let mut result = String::new();
-    let mut chars = text.chars().peekable();
+/// Tabs have no fixed cell width, so they are expanded before measuring.
+const TAB_EXPANSION: &str = "    ";
 
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if let Some('[') = chars.peek().copied() {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if next == 'm' {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        result.push(ch);
+/// Parses one line of ANSI-coloured text (no newlines) into a styled `Line`.
+fn parse_ansi_line(raw: &str) -> Line<'static> {
+    if !raw.contains('\x1b') {
+        return Line::raw(raw.to_string());
     }
-    result
-}
-
-/// Convert screen column to character offset, skipping ANSI codes
-fn screen_col_to_char_offset(ansi_line: &str, screen_col: usize) -> usize {
-    let mut visible_count = 0;
-    let mut char_count = 0;
-    let mut chars = ansi_line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if let Some('[') = chars.peek().copied() {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if next == 'm' {
-                        break;
-                    }
-                }
-            }
-            continue;
+    match raw.into_text() {
+        Ok(text) => {
+            let spans: Vec<Span<'static>> = text
+                .lines
+                .into_iter()
+                .flat_map(|line| {
+                    let line_style = line.style;
+                    line.spans.into_iter().map(move |span| {
+                        let style = line_style.patch(span.style);
+                        span.style(style)
+                    })
+                })
+                .collect();
+            Line::from(spans)
         }
-
-        if visible_count >= screen_col {
-            break;
-        }
-
-        visible_count += 1;
-        char_count += 1;
+        Err(_) => Line::raw(raw.replace('\x1b', "")),
     }
-
-    char_count
 }
 
-#[derive(Clone)]
-struct WrappedLineInfo {
+/// The unstyled text of a line.
+fn line_plain(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn char_width(c: char) -> usize {
+    c.width().unwrap_or(0)
+}
+
+/// Hard-wraps a styled line into rows of at most `width` terminal cells, keeping
+/// each span's style. Returns each row with the range of characters of `line` it
+/// holds. Always returns at least one row.
+fn wrap_line(line: &Line<'_>, width: usize) -> Vec<(Line<'static>, usize, usize)> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut row_width = 0usize;
+    let mut row_start = 0usize;
+    let mut char_idx = 0usize;
+
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        let mut current = String::new();
+        for c in span.content.chars() {
+            let w = char_width(c);
+            if row_width > 0 && row_width + w > width {
+                if !current.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut current), style));
+                }
+                rows.push((Line::from(std::mem::take(&mut spans)), row_start, char_idx));
+                row_start = char_idx;
+                row_width = 0;
+            }
+            current.push(c);
+            row_width += w;
+            char_idx += 1;
+        }
+        if !current.is_empty() {
+            spans.push(Span::styled(current, style));
+        }
+    }
+    rows.push((Line::from(spans), row_start, char_idx));
+    rows
+}
+
+/// One screen row of the output pane.
+#[derive(Debug, Clone)]
+struct WrappedRow {
+    line: Line<'static>,
+    /// Index of the output line this row belongs to.
     line_idx: usize,
+    /// Characters `char_start..char_end` of that output line are on this row.
     char_start: usize,
     char_end: usize,
 }
 
-fn build_line_mapping(lines: &[String], width: usize) -> Vec<WrappedLineInfo> {
-    let mut mapping = Vec::new();
-
+fn wrap_output(lines: &[Line<'static>], width: usize) -> Vec<WrappedRow> {
+    let mut rows = Vec::new();
     for (line_idx, line) in lines.iter().enumerate() {
-        let wrapped = wrap_ansi_line(line, width);
-        let mut char_start = 0;
-
-        for segment in wrapped {
-            let visible = strip_ansi_codes(&segment);
-            let char_end = char_start + visible.chars().count();
-            mapping.push(WrappedLineInfo {
+        for (row, char_start, char_end) in wrap_line(line, width) {
+            rows.push(WrappedRow {
+                line: row,
                 line_idx,
                 char_start,
                 char_end,
             });
-            char_start = char_end;
         }
     }
-
-    mapping
+    if rows.is_empty() {
+        rows.push(WrappedRow {
+            line: Line::default(),
+            line_idx: 0,
+            char_start: 0,
+            char_end: 0,
+        });
+    }
+    rows
 }
 
-fn render_line_with_selection(
-    info: &WrappedLineInfo,
-    wrapped_line: &str,
+/// Index of the first wrapped row shown when `height` rows fit and the view is
+/// scrolled `scroll_from_bottom` rows up from the end.
+fn first_visible_row(total_rows: usize, height: usize, scroll_from_bottom: usize) -> usize {
+    let max_scroll = total_rows.saturating_sub(height);
+    max_scroll - scroll_from_bottom.min(max_scroll)
+}
+
+/// Maps a screen column within a row to the index of the character drawn there
+/// (or the row's character count when the column is past the end).
+fn col_to_char_offset(line: &Line<'_>, col: usize) -> usize {
+    let mut cells = 0usize;
+    let mut chars = 0usize;
+    for c in line.spans.iter().flat_map(|span| span.content.chars()) {
+        let w = char_width(c);
+        if cells + w > col {
+            break;
+        }
+        cells += w;
+        chars += 1;
+    }
+    chars
+}
+
+/// Returns `line` with characters `start..end` shown reversed, keeping their colours.
+fn highlight_chars(line: &Line<'static>, start: usize, end: usize) -> Line<'static> {
+    if start >= end {
+        return line.clone();
+    }
+    let mut spans = Vec::new();
+    let mut idx = 0usize;
+    for span in &line.spans {
+        let mut before = String::new();
+        let mut inside = String::new();
+        let mut after = String::new();
+        for c in span.content.chars() {
+            if idx < start {
+                before.push(c);
+            } else if idx < end {
+                inside.push(c);
+            } else {
+                after.push(c);
+            }
+            idx += 1;
+        }
+        if !before.is_empty() {
+            spans.push(Span::styled(before, span.style));
+        }
+        if !inside.is_empty() {
+            spans.push(Span::styled(
+                inside,
+                span.style.add_modifier(Modifier::REVERSED),
+            ));
+        }
+        if !after.is_empty() {
+            spans.push(Span::styled(after, span.style));
+        }
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// The part of `row` covered by the (inclusive) selection, relative to the row.
+fn selection_in_row(
+    row: &WrappedRow,
     sel_start: TextPosition,
     sel_end: TextPosition,
-) -> Text<'static> {
-    use ratatui::style::{Modifier, Style};
-    use ratatui::text::{Line, Span};
-
-    // Determine highlight range within this wrapped segment
-    let segment_len = info.char_end.saturating_sub(info.char_start);
-    let (mut hl_start, mut hl_end) =
-        if info.line_idx == sel_start.line_idx && info.line_idx == sel_end.line_idx {
-            // Selection on same line
-            (
-                sel_start.char_offset.saturating_sub(info.char_start),
-                (sel_end.char_offset + 1)
-                    .saturating_sub(info.char_start)
-                    .min(info.char_end - info.char_start),
-            )
-        } else if info.line_idx == sel_start.line_idx {
-            // Selection starts here
-            (
-                sel_start.char_offset.saturating_sub(info.char_start),
-                info.char_end - info.char_start,
-            )
-        } else if info.line_idx == sel_end.line_idx {
-            // Selection ends here
-            (
-                0,
-                (sel_end.char_offset + 1)
-                    .saturating_sub(info.char_start)
-                    .min(info.char_end - info.char_start),
-            )
-        } else {
-            // Entire line selected
-            (0, info.char_end - info.char_start)
-        };
-    hl_start = hl_start.min(segment_len);
-    hl_end = hl_end.min(segment_len);
-    if hl_end < hl_start {
-        hl_end = hl_start;
+) -> Option<(usize, usize)> {
+    if row.line_idx < sel_start.line_idx || row.line_idx > sel_end.line_idx {
+        return None;
     }
-
-    // Build spans with selection highlight
-    let visible = strip_ansi_codes(wrapped_line);
-    let chars: Vec<char> = visible.chars().collect();
-
-    let before: String = chars.iter().take(hl_start).collect();
-    let selected: String = chars
-        .iter()
-        .skip(hl_start)
-        .take(hl_end - hl_start)
-        .collect();
-    let after: String = chars.iter().skip(hl_end).collect();
-
-    let mut spans = Vec::new();
-    if !before.is_empty() {
-        spans.push(Span::raw(before));
-    }
-    if !selected.is_empty() {
-        spans.push(Span::styled(
-            selected,
-            Style::default().add_modifier(Modifier::REVERSED),
-        ));
-    }
-    if !after.is_empty() {
-        spans.push(Span::raw(after));
-    }
-
-    Text::from(Line::from(spans))
+    let lo = if row.line_idx == sel_start.line_idx {
+        sel_start.char_offset
+    } else {
+        0
+    };
+    let hi = if row.line_idx == sel_end.line_idx {
+        sel_end.char_offset + 1
+    } else {
+        usize::MAX
+    };
+    let start = lo.max(row.char_start);
+    let end = hi.min(row.char_end);
+    (start < end).then(|| (start - row.char_start, end - row.char_start))
 }
+
+/// Wraps `line` to fit after `prefix`, putting `prefix` on the first row and
+/// matching blank padding on the rest.
+fn wrap_with_prefix(prefix: Span<'static>, line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
+    let prefix_width = prefix.width();
+    let available = width.saturating_sub(prefix_width).max(1);
+    let padding = Span::styled(" ".repeat(prefix_width), prefix.style);
+    wrap_line(line, available)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (row, _, _))| {
+            let lead = if idx == 0 {
+                prefix.clone()
+            } else {
+                padding.clone()
+            };
+            let mut spans = Vec::with_capacity(row.spans.len() + 1);
+            spans.push(lead);
+            spans.extend(row.spans);
+            Line::from(spans)
+        })
+        .collect()
+}
+
+// =============================================================================
+// Frame layout
+// =============================================================================
+
+struct FrameLayout {
+    output: Rect,
+    queue: Option<(Rect, Vec<Line<'static>>)>,
+    todo: Option<(Rect, Vec<Line<'static>>)>,
+    input: Rect,
+    input_layout: InputLayout,
+}
+
+/// Splits the screen into output, queue, todo and input panes. Used both to draw
+/// a frame and to map mouse positions back to output text.
+fn compute_frame_layout(snapshot: &TuiSnapshot, area: Rect) -> FrameLayout {
+    let width = area.width as usize;
+    let max_input_height = area.height.saturating_sub(MIN_OUTPUT_HEIGHT as u16).max(2);
+    let input_layout = build_input_layout(snapshot, width);
+    let input_height = (input_layout.lines.len().max(1) + 2).min(max_input_height as usize) as u16;
+
+    let max_queue_height = area
+        .height
+        .saturating_sub(MIN_OUTPUT_HEIGHT as u16 + input_height);
+    let (queue_height, queue_lines) = build_queue_layout(snapshot, width, max_queue_height);
+
+    let max_todo_height = area
+        .height
+        .saturating_sub(MIN_OUTPUT_HEIGHT as u16 + input_height + queue_height);
+    let (todo_height, todo_lines) = build_todo_layout(snapshot, width, max_todo_height);
+
+    let output_height = area
+        .height
+        .saturating_sub(input_height + queue_height + todo_height);
+
+    let chunks = Layout::vertical([
+        Constraint::Length(output_height),
+        Constraint::Length(queue_height),
+        Constraint::Length(todo_height),
+        Constraint::Length(input_height),
+    ])
+    .split(area);
+
+    FrameLayout {
+        output: chunks[0],
+        queue: (queue_height > 0).then(|| (chunks[1], queue_lines)),
+        todo: (todo_height > 0).then(|| (chunks[2], todo_lines)),
+        input: chunks[3],
+        input_layout,
+    }
+}
+
+// =============================================================================
+// Output pane
+// =============================================================================
 
 fn build_output_text(snapshot: &TuiSnapshot, rect: Rect) -> Text<'static> {
     if rect.height == 0 || rect.width == 0 {
         return Text::default();
     }
 
-    let width = rect.width as usize;
     let height = rect.height as usize;
-    let output_lines = build_output_lines(&snapshot.output_lines, width);
-    let max_scroll = output_lines.len().saturating_sub(height);
-    let scroll_from_bottom = snapshot.output_scroll.min(max_scroll);
-    let scroll = max_scroll.saturating_sub(scroll_from_bottom);
+    let rows = wrap_output(&snapshot.output_lines, rect.width as usize);
+    let first = first_visible_row(rows.len(), height, snapshot.output_scroll);
 
-    let mut text = Text::default();
+    let lines: Vec<Line<'static>> = rows
+        .into_iter()
+        .skip(first)
+        .take(height)
+        .map(|row| match snapshot.selection_range {
+            Some((start, end)) => match selection_in_row(&row, start, end) {
+                Some((hl_start, hl_end)) => highlight_chars(&row.line, hl_start, hl_end),
+                None => row.line,
+            },
+            None => row.line,
+        })
+        .collect();
 
-    // Build line-to-position mapping for selection
-    let line_map = if snapshot.selection_range.is_some() {
-        build_line_mapping(&snapshot.output_lines, width)
-    } else {
-        vec![]
-    };
-
-    for (wrapped_idx, line) in output_lines.into_iter().skip(scroll).enumerate() {
-        let absolute_wrapped_idx = scroll + wrapped_idx;
-
-        if let Some((start, end)) = snapshot.selection_range {
-            if let Some(info) = line_map.get(absolute_wrapped_idx) {
-                if info.line_idx >= start.line_idx && info.line_idx <= end.line_idx {
-                    // This line may contain selection
-                    let line_text = render_line_with_selection(info, &line, start, end);
-                    text.lines.extend(line_text.lines);
-                    continue;
-                }
-            }
-        }
-
-        // No selection on this line
-        let line_text = line
-            .into_text()
-            .unwrap_or_else(|_| Text::from(line.clone()));
-        text.lines.extend(line_text.lines);
-    }
-
-    text
+    Text::from(lines)
 }
 
-fn build_queue_layout(snapshot: &TuiSnapshot, width: usize, max_height: u16) -> (u16, Vec<String>) {
+fn build_output_text_with_prompt(
+    snapshot: &TuiSnapshot,
+    rect: Rect,
+    view: &PermissionView<'_>,
+) -> Text<'static> {
+    if rect.height == 0 || rect.width == 0 {
+        return Text::default();
+    }
+
+    let width = rect.width as usize;
+    let height = rect.height as usize;
+    let mut lines: Vec<Line<'static>> = wrap_output(&snapshot.output_lines, width)
+        .into_iter()
+        .map(|row| row.line)
+        .collect();
+
+    lines.push(Line::default());
+    lines.extend(build_permission_lines(
+        view.prompt,
+        view.selected,
+        view.buffer,
+        width,
+    ));
+
+    let start = lines.len().saturating_sub(height);
+    Text::from(lines.split_off(start))
+}
+
+fn build_permission_lines(
+    prompt: &PermissionPrompt,
+    selected: usize,
+    buffer: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let summary = parse_ansi_line(&prompt.summary).patch_style(Modifier::BOLD);
+    lines.extend(
+        wrap_line(&summary, width)
+            .into_iter()
+            .map(|(row, _, _)| row),
+    );
+
+    if !prompt.detail.is_empty() {
+        lines.push(Line::default());
+        for detail in prompt.detail.lines() {
+            let detail = parse_ansi_line(&detail.replace('\t', TAB_EXPANSION));
+            lines.extend(wrap_line(&detail, width).into_iter().map(|(row, _, _)| row));
+        }
+    }
+
+    lines.push(Line::default());
+    for (idx, option) in prompt.options.iter().enumerate() {
+        let is_selected = idx == selected;
+        let style = if is_selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        let prefix = Span::styled(if is_selected { "> " } else { "  " }, style);
+        let label = Line::styled(format!("{}. {}", idx + 1, option), style);
+        lines.extend(wrap_with_prefix(prefix, &label, width));
+    }
+
+    if !buffer.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::raw(format!("Selection: {}", buffer)));
+    }
+
+    lines
+}
+
+fn build_selection_lines(
+    prompt: &SelectionPrompt,
+    selected: usize,
+    scroll_offset: usize,
+    max_visible: usize,
+) -> Vec<Line<'static>> {
+    let hint = Style::default().fg(Color::DarkGray);
+    let visible_end = (scroll_offset + max_visible).min(prompt.options.len());
+    let mut lines = vec![
+        Line::styled(
+            prompt.title.clone(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::default(),
+    ];
+
+    if scroll_offset > 0 {
+        lines.push(Line::styled(
+            format!("  ↑ {} more above", scroll_offset),
+            hint,
+        ));
+    }
+
+    for idx in scroll_offset..visible_end {
+        let option = &prompt.options[idx];
+        if idx == selected {
+            lines.push(Line::styled(
+                format!("> {}", option),
+                Style::default().add_modifier(Modifier::REVERSED),
+            ));
+        } else {
+            lines.push(Line::raw(format!("  {}", option)));
+        }
+    }
+
+    let remaining = prompt.options.len().saturating_sub(visible_end);
+    if remaining > 0 {
+        lines.push(Line::styled(format!("  ↓ {} more below", remaining), hint));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        format!(
+            "({}/{}) ↑/↓ navigate, Enter select, Esc cancel",
+            selected + 1,
+            prompt.options.len()
+        ),
+        hint,
+    ));
+    lines
+}
+
+// =============================================================================
+// Queue and todo panes
+// =============================================================================
+
+fn build_queue_layout(
+    snapshot: &TuiSnapshot,
+    width: usize,
+    max_height: u16,
+) -> (u16, Vec<Line<'static>>) {
     if snapshot.queued.is_empty() || max_height < 3 || width == 0 {
         return (0, Vec::new());
     }
 
     let inner_height = max_height.saturating_sub(2) as usize;
-    if inner_height == 0 {
-        return (0, Vec::new());
-    }
-
     let queue_lines = build_queue_lines(&snapshot.queued, width, inner_height);
     if queue_lines.is_empty() {
         return (0, Vec::new());
@@ -1595,7 +1502,7 @@ fn build_queue_layout(snapshot: &TuiSnapshot, width: usize, max_height: u16) -> 
     (height, queue_lines)
 }
 
-fn build_queue_lines(queue: &[String], width: usize, max_lines: usize) -> Vec<String> {
+fn build_queue_lines(queue: &[String], width: usize, max_lines: usize) -> Vec<Line<'static>> {
     if width == 0 || max_lines == 0 {
         return Vec::new();
     }
@@ -1604,25 +1511,19 @@ fn build_queue_lines(queue: &[String], width: usize, max_lines: usize) -> Vec<St
     let mut items_rendered = 0usize;
     let mut truncated = false;
 
-    for (idx, item) in queue.iter().enumerate() {
+    'items: for (idx, item) in queue.iter().enumerate() {
         let prefix = format!("{}) ", idx + 1);
-        let available = width.saturating_sub(prefix.len()).max(1);
-        let wrapped = wrap_ansi_line(item, available);
         let padding = " ".repeat(prefix.len());
-        for (wrap_idx, segment) in wrapped.iter().enumerate() {
-            if lines.len() >= max_lines {
-                truncated = true;
-                break;
+        for (part_idx, part) in item.split('\n').enumerate() {
+            let lead = if part_idx == 0 { &prefix } else { &padding };
+            let part = Line::raw(part.replace('\t', TAB_EXPANSION));
+            for row in wrap_with_prefix(Span::raw(lead.clone()), &part, width) {
+                if lines.len() >= max_lines {
+                    truncated = true;
+                    break 'items;
+                }
+                lines.push(row);
             }
-            let prefix_used = if wrap_idx == 0 {
-                prefix.as_str()
-            } else {
-                padding.as_str()
-            };
-            lines.push(format!("{}{}", prefix_used, segment));
-        }
-        if truncated {
-            break;
         }
         items_rendered += 1;
         if lines.len() >= max_lines {
@@ -1632,28 +1533,22 @@ fn build_queue_lines(queue: &[String], width: usize, max_lines: usize) -> Vec<St
 
     if truncated && !lines.is_empty() {
         let remaining = queue.len().saturating_sub(items_rendered);
-        let indicator = format!("... ({} more)", remaining.max(1));
-        let trimmed: String = indicator.chars().take(width).collect();
+        let indicator: String = format!("... ({} more)", remaining.max(1))
+            .chars()
+            .take(width)
+            .collect();
         let last_idx = lines.len() - 1;
-        lines[last_idx] = trimmed;
+        lines[last_idx] = Line::raw(indicator);
     }
 
     lines
 }
 
-fn build_queue_text(lines: &[String]) -> Text<'static> {
-    let mut text = Text::default();
-    for line in lines {
-        let line_text = line
-            .clone()
-            .into_text()
-            .unwrap_or_else(|_| Text::from(line.clone()));
-        text.lines.extend(line_text.lines);
-    }
-    text
-}
-
-fn build_todo_layout(snapshot: &TuiSnapshot, width: usize, max_height: u16) -> (u16, Vec<String>) {
+fn build_todo_layout(
+    snapshot: &TuiSnapshot,
+    width: usize,
+    max_height: u16,
+) -> (u16, Vec<Line<'static>>) {
     if snapshot.todos.is_empty()
         || snapshot.todos.iter().all(|todo| todo.completed)
         || max_height < 3
@@ -1663,10 +1558,6 @@ fn build_todo_layout(snapshot: &TuiSnapshot, width: usize, max_height: u16) -> (
     }
 
     let inner_height = max_height.saturating_sub(2) as usize;
-    if inner_height == 0 {
-        return (0, Vec::new());
-    }
-
     let todo_lines = build_todo_lines(&snapshot.todos, width, inner_height);
     if todo_lines.is_empty() {
         return (0, Vec::new());
@@ -1680,123 +1571,69 @@ fn build_todo_lines(
     todos: &[crate::tools::create_todo::TodoItem],
     width: usize,
     max_lines: usize,
-) -> Vec<String> {
+) -> Vec<Line<'static>> {
     if width == 0 || max_lines == 0 {
         return Vec::new();
     }
 
-    let mut lines = Vec::new();
-    let mut pending = Vec::new();
-    let mut completed = Vec::new();
-    for todo in todos {
-        if todo.completed {
-            completed.push(todo);
-        } else {
-            pending.push(todo);
-        }
-    }
-    let mut ordered = Vec::with_capacity(todos.len());
-    ordered.extend(pending);
-    ordered.extend(completed);
+    let pending_style = Style::default().add_modifier(Modifier::BOLD);
+    let completed_style = pending_style.add_modifier(Modifier::DIM);
+
+    let mut ordered: Vec<_> = todos.iter().filter(|todo| !todo.completed).collect();
+    ordered.extend(todos.iter().filter(|todo| todo.completed));
     let item_limit = 10usize.min(ordered.len());
 
+    let mut lines = Vec::new();
     for todo in ordered.iter().take(item_limit) {
-        let checkbox = if todo.completed { "[✓]" } else { "[ ]" };
-        let prefix = format!("  {} ", checkbox);
-        let available = width.saturating_sub(prefix.len()).max(1);
-        let wrapped = wrap_ansi_line(&todo.description, available);
-        let padding = " ".repeat(prefix.len());
+        let (style, check_style, check) = if todo.completed {
+            (completed_style, completed_style.fg(Color::Green), "✓")
+        } else {
+            (pending_style, pending_style, " ")
+        };
+        let description = Line::styled(todo.description.replace('\t', TAB_EXPANSION), style);
+        let prefix_width = "  [ ] ".len();
+        let available = width.saturating_sub(prefix_width).max(1);
 
-        for (wrap_idx, segment) in wrapped.iter().enumerate() {
+        for (idx, (row, _, _)) in wrap_line(&description, available).into_iter().enumerate() {
             if lines.len() >= max_lines {
-                break;
+                return lines;
             }
-            let prefix_used = if wrap_idx == 0 {
-                prefix.as_str()
+            let mut spans = if idx == 0 {
+                vec![
+                    Span::styled("  [", style),
+                    Span::styled(check, check_style),
+                    Span::styled("] ", style),
+                ]
             } else {
-                padding.as_str()
+                vec![Span::styled(" ".repeat(prefix_width), style)]
             };
-            lines.push(format!("{}{}", prefix_used, segment));
-        }
-
-        if lines.len() >= max_lines {
-            break;
+            spans.extend(row.spans);
+            lines.push(Line::from(spans));
         }
     }
 
     let remaining = ordered.len().saturating_sub(item_limit);
-    if remaining > 0 && lines.len() < max_lines {
-        let prefix = "  ";
-        let available = width.saturating_sub(prefix.len()).max(1);
-        let wrapped = wrap_ansi_line(&format!("...({} more)...", remaining), available);
-        for segment in wrapped {
+    if remaining > 0 {
+        let more = Line::styled(format!("...({} more)...", remaining), pending_style);
+        for row in wrap_with_prefix(Span::raw("  "), &more, width) {
             if lines.len() >= max_lines {
                 break;
             }
-            lines.push(format!("{}{}", prefix, segment));
+            lines.push(row);
         }
     }
 
     lines
 }
 
-fn build_todo_text(lines: &[String]) -> Text<'static> {
-    let mut text = Text::default();
-    for line in lines {
-        if line.is_empty() {
-            text.lines.push(Line::from(""));
-            continue;
-        }
-        let base_style = Style::default().add_modifier(Modifier::BOLD);
-        let completed_prefix = "  [✓] ";
+// =============================================================================
+// Input pane
+// =============================================================================
 
-        if line.starts_with(completed_prefix) {
-            let rest = &line[completed_prefix.len()..];
-            let completed_style = base_style.add_modifier(Modifier::DIM);
-            let completed_check_style = completed_style.fg(Color::Green);
-            text.lines.push(Line::from(vec![
-                Span::styled("  [", completed_style),
-                Span::styled("✓", completed_check_style),
-                Span::styled("] ", completed_style),
-                Span::styled(rest.to_string(), completed_style),
-            ]));
-        } else {
-            text.lines
-                .push(Line::from(Span::styled(line.clone(), base_style)));
-        }
-    }
-    text
-}
-
-fn build_output_text_with_prompt(
-    snapshot: &TuiSnapshot,
-    rect: Rect,
-    prompt: &PermissionPrompt,
-    selected: usize,
-    buffer: &str,
-) -> Text<'static> {
-    if rect.height == 0 || rect.width == 0 {
-        return Text::default();
-    }
-
-    let width = rect.width as usize;
-    let height = rect.height as usize;
-    let output_lines = build_output_lines(&snapshot.output_lines, width);
-    let mut lines = Vec::new();
-    for line in output_lines {
-        let line_text = line
-            .into_text()
-            .unwrap_or_else(|_| Text::from(line.clone()));
-        lines.extend(line_text.lines);
-    }
-
-    lines.push(Line::from(""));
-    lines.extend(build_permission_lines(prompt, selected, buffer, width));
-
-    let start = lines.len().saturating_sub(height);
-    let mut text = Text::default();
-    text.lines = lines.into_iter().skip(start).collect();
-    text
+struct InputLayout {
+    lines: Vec<Line<'static>>,
+    cursor_row: usize,
+    cursor_col: usize,
 }
 
 fn build_input_text_with_layout(
@@ -1810,11 +1647,7 @@ fn build_input_text_with_layout(
     let width = rect.width as usize;
     let inner_height = rect.height.saturating_sub(2) as usize;
 
-    let mut input_scroll = if input_layout.lines.len() > inner_height {
-        input_layout.lines.len() - inner_height
-    } else {
-        0
-    };
+    let mut input_scroll = input_layout.lines.len().saturating_sub(inner_height);
     if input_layout.cursor_row >= input_scroll + inner_height {
         input_scroll = input_layout
             .cursor_row
@@ -1824,19 +1657,13 @@ fn build_input_text_with_layout(
         input_scroll = input_layout.cursor_row;
     }
 
-    let mut visible_text = Text::default();
-    for line in input_layout
+    let visible: Vec<Line<'static>> = input_layout
         .lines
         .iter()
         .skip(input_scroll)
         .take(inner_height)
-    {
-        let line_text = line
-            .clone()
-            .into_text()
-            .unwrap_or_else(|_| Text::from(line.clone()));
-        visible_text.lines.extend(line_text.lines);
-    }
+        .cloned()
+        .collect();
 
     let cursor_row_offset = input_layout
         .cursor_row
@@ -1844,61 +1671,77 @@ fn build_input_text_with_layout(
         .min(inner_height.saturating_sub(1)) as u16;
     let cursor_col = input_layout.cursor_col.min(width.saturating_sub(1)) as u16;
 
-    (visible_text, cursor_row_offset, cursor_col)
+    (Text::from(visible), cursor_row_offset, cursor_col)
 }
 
 fn build_input_layout(snapshot: &TuiSnapshot, width: usize) -> InputLayout {
-    let mut lines = Vec::new();
-    let mut cursor_row = 0;
-    let mut cursor_col = 0;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut cursor_row = 0usize;
+    let mut cursor_col = INPUT_PREFIX_MAIN.len();
+    let mut cursor_padding = None;
 
-    let input_lines: Vec<&str> = snapshot.input_display.split('\n').collect();
-    let raw_lines: Vec<&str> = snapshot.input_raw.split('\n').collect();
-
-    let (cursor_line_idx, cursor_col_in_line) =
+    let (cursor_line_idx, cursor_char) =
         cursor_position_in_lines(&snapshot.input_raw, snapshot.cursor_pos);
 
-    let mut total_rows = 0usize;
-
-    for (idx, line) in input_lines.iter().enumerate() {
+    for (idx, display_line) in snapshot.input_display.split('\n').enumerate() {
         let prefix = if idx == 0 {
             INPUT_PREFIX_MAIN
         } else {
             INPUT_PREFIX_CONT
         };
         let available = width.saturating_sub(prefix.len()).max(1);
+        let styled = parse_ansi_line(display_line);
+        let rows = wrap_line(&styled, available);
 
-        let wrapped = wrap_ansi_line(line, available);
+        if idx == cursor_line_idx {
+            // The row holding the cursor is the first one that ends after it. A
+            // cursor at the end of a full last row goes to the start of a new row.
+            let (row_idx, row_start) = rows
+                .iter()
+                .position(|(_, _, end)| cursor_char < *end)
+                .map(|i| (i, rows[i].1))
+                .unwrap_or_else(|| {
+                    let last = rows.len() - 1;
+                    let (row, start, _) = &rows[last];
+                    if row.width() >= available && cursor_char > *start {
+                        cursor_padding = Some(" ".repeat(prefix.len()));
+                        (last + 1, cursor_char)
+                    } else {
+                        (last, *start)
+                    }
+                });
+            let col_in_row: usize = rows
+                .get(row_idx)
+                .map(|(row, _, _)| {
+                    row.spans
+                        .iter()
+                        .flat_map(|span| span.content.chars())
+                        .take(cursor_char - row_start)
+                        .map(char_width)
+                        .sum()
+                })
+                .unwrap_or(0);
+            cursor_row = lines.len() + row_idx;
+            cursor_col = prefix.len() + col_in_row;
+        }
+
         let padding = " ".repeat(prefix.len());
-        for (wrap_idx, segment) in wrapped.iter().enumerate() {
-            let prefix_used = if wrap_idx == 0 {
+        for (row_idx, (row, _, _)) in rows.into_iter().enumerate() {
+            let lead = if row_idx == 0 {
                 prefix
             } else {
                 padding.as_str()
             };
-            lines.push(format!("{}{}", prefix_used, segment));
+            let mut spans = vec![Span::raw(lead.to_string())];
+            spans.extend(row.spans);
+            lines.push(Line::from(spans));
         }
-
-        let raw_line_len = raw_lines.get(idx).map(|v| v.chars().count()).unwrap_or(0);
-        let wraps = if raw_line_len == 0 {
-            0
-        } else {
-            raw_line_len.saturating_sub(1) / available
-        };
 
         if idx == cursor_line_idx {
-            cursor_row = total_rows + (cursor_col_in_line / available);
-            let col_in_wrap = cursor_col_in_line % available;
-            cursor_col = prefix.len() + col_in_wrap;
+            if let Some(padding) = cursor_padding.take() {
+                lines.push(Line::raw(padding));
+            }
         }
-
-        total_rows += wraps + 1;
-    }
-
-    if lines.is_empty() {
-        lines.push(format!("{}{}", INPUT_PREFIX_MAIN, ""));
-        cursor_row = 0;
-        cursor_col = INPUT_PREFIX_MAIN.len();
     }
 
     InputLayout {
@@ -1923,74 +1766,6 @@ fn cursor_position_in_lines(text: &str, cursor_pos: usize) -> (usize, usize) {
     }
 
     (line_idx, col)
-}
-
-fn build_output_lines(lines: &[String], width: usize) -> Vec<String> {
-    let mut output_lines = Vec::new();
-    let width = width.max(1);
-
-    for line in lines {
-        let wrapped = wrap_ansi_line(line, width);
-        output_lines.extend(wrapped);
-    }
-
-    if output_lines.is_empty() {
-        output_lines.push(String::new());
-    }
-
-    output_lines
-}
-
-fn build_permission_lines(
-    prompt: &PermissionPrompt,
-    selected: usize,
-    buffer: &str,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let summary_style = Style::default().add_modifier(Modifier::BOLD);
-    for segment in wrap_ansi_line(&prompt.summary, width) {
-        lines.push(Line::from(Span::styled(segment, summary_style)));
-    }
-
-    if !prompt.detail.is_empty() {
-        lines.push(Line::from(""));
-        for line in prompt.detail.lines() {
-            for segment in wrap_ansi_line(line, width) {
-                lines.push(Line::from(segment));
-            }
-        }
-    }
-
-    lines.push(Line::from(""));
-    for (idx, option) in prompt.options.iter().enumerate() {
-        let prefix = if idx == selected { "> " } else { "  " };
-        let label = format!("{}. {}", idx + 1, option);
-        let available = width.saturating_sub(prefix.len()).max(1);
-        let wrapped = wrap_ansi_line(&label, available);
-        let style = if idx == selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        let padding = " ".repeat(prefix.len());
-        for (wrap_idx, segment) in wrapped.iter().enumerate() {
-            let prefix_used = if wrap_idx == 0 {
-                prefix
-            } else {
-                padding.as_str()
-            };
-            let text = format!("{}{}", prefix_used, segment);
-            lines.push(Line::from(Span::styled(text, style)));
-        }
-    }
-
-    if !buffer.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(format!("Selection: {}", buffer)));
-    }
-
-    lines
 }
 
 /// When bracketed paste is unavailable, a multiline paste arrives as a burst of Key events.
@@ -2043,48 +1818,6 @@ fn drain_queued_input_after_enter() -> Result<Option<String>> {
     } else {
         Ok(None)
     }
-}
-
-fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![String::new()];
-    }
-
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut visible = 0usize;
-    let mut chars = line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            current.push(ch);
-            if let Some('[') = chars.peek().copied() {
-                current.push('[');
-                chars.next();
-                while let Some(next) = chars.next() {
-                    current.push(next);
-                    if next == 'm' {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-
-        current.push(ch);
-        visible += 1;
-        if visible >= width {
-            segments.push(current);
-            current = String::new();
-            visible = 0;
-        }
-    }
-
-    if !current.is_empty() || segments.is_empty() {
-        segments.push(current);
-    }
-
-    segments
 }
 
 fn normalize_cursor_pos(text: &str, cursor_pos: usize) -> usize {
@@ -2140,6 +1873,358 @@ pub fn init_tui_output(formatter: &formatter::CodeFormatter) -> Result<Tui> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(line: &Line<'_>) -> String {
+        line_plain(line)
+    }
+
+    fn wrap_plain(line: &str, width: usize) -> Vec<String> {
+        wrap_line(&parse_ansi_line(line), width)
+            .iter()
+            .map(|(row, _, _)| plain(row))
+            .collect()
+    }
+
+    fn snapshot_with(output: &[&str], input: &str, cursor_pos: usize) -> TuiSnapshot {
+        let mut buffer = OutputBuffer::new(100);
+        buffer.push_text(&output.join("\n"));
+        TuiSnapshot {
+            output_lines: if output.is_empty() {
+                vec![]
+            } else {
+                buffer.lines
+            },
+            queued: vec![],
+            input_display: input.to_string(),
+            input_raw: input.to_string(),
+            cursor_pos,
+            output_scroll: 0,
+            selection_range: None,
+            todos: vec![],
+            thinking: false,
+            thinking_frame: 0,
+        }
+    }
+
+    // =============================================================================
+    // Styled text Tests
+    // =============================================================================
+
+    #[test]
+    fn test_parse_ansi_line_plain() {
+        let line = parse_ansi_line("Hello");
+        assert_eq!(plain(&line), "Hello");
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].style, Style::default());
+    }
+
+    #[test]
+    fn test_parse_ansi_line_colors() {
+        let line = parse_ansi_line("\x1b[31mRed\x1b[0m \x1b[1;32mGreen\x1b[0m");
+        assert_eq!(plain(&line), "Red Green");
+        let red = line.spans.iter().find(|s| s.content == "Red").unwrap();
+        assert_eq!(red.style.fg, Some(Color::Red));
+        let green = line.spans.iter().find(|s| s.content == "Green").unwrap();
+        assert_eq!(green.style.fg, Some(Color::Green));
+        assert!(green.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn test_parse_ansi_line_only_escapes() {
+        assert_eq!(plain(&parse_ansi_line("\x1b[31m\x1b[0m")), "");
+    }
+
+    #[test]
+    fn test_output_buffer_keeps_colors() {
+        let mut buffer = OutputBuffer::new(100);
+        buffer.push_text("\x1b[34mBlue\x1b[0m text\nnext");
+        assert_eq!(buffer.lines.len(), 2);
+        assert_eq!(plain(&buffer.lines[0]), "Blue text");
+        assert_eq!(buffer.lines[0].spans[0].style.fg, Some(Color::Blue));
+        assert_eq!(plain(&buffer.lines[1]), "next");
+    }
+
+    #[test]
+    fn test_output_buffer_escape_split_across_writes() {
+        let mut buffer = OutputBuffer::new(100);
+        buffer.push_text("\x1b[3");
+        buffer.push_text("1mRed\x1b[0m");
+        assert_eq!(plain(&buffer.lines[0]), "Red");
+        assert_eq!(buffer.lines[0].spans[0].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn test_output_buffer_style_continues_across_writes() {
+        let mut buffer = OutputBuffer::new(100);
+        buffer.push_text("\x1b[32mGre");
+        buffer.push_text("en\x1b[0m");
+        assert_eq!(plain(&buffer.lines[0]), "Green");
+        assert!(buffer.lines[0]
+            .spans
+            .iter()
+            .all(|s| s.style.fg == Some(Color::Green)));
+    }
+
+    #[test]
+    fn test_output_buffer_expands_tabs() {
+        let mut buffer = OutputBuffer::new(100);
+        buffer.push_text("a\tb");
+        assert_eq!(plain(&buffer.lines[0]), "a    b");
+    }
+
+    #[test]
+    fn test_wrap_line_no_wrap() {
+        assert_eq!(wrap_plain("Hello", 10), vec!["Hello"]);
+    }
+
+    #[test]
+    fn test_wrap_line_exact_width() {
+        assert_eq!(wrap_plain("12345", 5), vec!["12345"]);
+    }
+
+    #[test]
+    fn test_wrap_line_needs_wrap() {
+        assert_eq!(wrap_plain("123456", 5), vec!["12345", "6"]);
+        assert_eq!(
+            wrap_plain("HelloWorldFooBar", 5),
+            vec!["Hello", "World", "FooBa", "r"]
+        );
+    }
+
+    #[test]
+    fn test_wrap_line_empty() {
+        assert_eq!(wrap_plain("", 10), vec![""]);
+    }
+
+    #[test]
+    fn test_wrap_line_zero_width_wraps_per_char() {
+        assert_eq!(wrap_plain("abc", 0), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_wrap_line_keeps_styles_across_rows() {
+        let rows = wrap_line(&parse_ansi_line("\x1b[31mHelloWorld\x1b[0m"), 5);
+        // Escape codes take no space, so there is no stray third row.
+        assert_eq!(rows.len(), 2);
+        for (row, _, _) in &rows {
+            assert!(row.spans.iter().all(|s| s.style.fg == Some(Color::Red)));
+        }
+        assert_eq!((rows[0].1, rows[0].2), (0, 5));
+        assert_eq!((rows[1].1, rows[1].2), (5, 10));
+    }
+
+    #[test]
+    fn test_wrap_line_wide_chars() {
+        // Each CJK character takes two cells.
+        assert_eq!(wrap_plain("世界你好", 5), vec!["世界", "你好"]);
+    }
+
+    #[test]
+    fn test_wrap_output_maps_rows_to_lines() {
+        let lines = vec![Line::raw("12345678"), Line::raw("AB")];
+        let rows = wrap_output(&lines, 4);
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|r| (plain(&r.line), r.line_idx, r.char_start, r.char_end))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("1234".to_string(), 0, 0, 4),
+                ("5678".to_string(), 0, 4, 8),
+                ("AB".to_string(), 1, 0, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_wrap_output_empty() {
+        let rows = wrap_output(&[], 20);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(plain(&rows[0].line), "");
+    }
+
+    #[test]
+    fn test_wrap_output_long_line() {
+        let rows = wrap_output(&[Line::raw("A".repeat(1000))], 10);
+        assert_eq!(rows.len(), 100);
+    }
+
+    #[test]
+    fn test_first_visible_row() {
+        assert_eq!(first_visible_row(10, 4, 0), 6);
+        assert_eq!(first_visible_row(10, 4, 2), 4);
+        assert_eq!(first_visible_row(10, 4, 100), 0);
+        assert_eq!(first_visible_row(3, 4, 0), 0);
+    }
+
+    #[test]
+    fn test_col_to_char_offset() {
+        let line = parse_ansi_line("\x1b[31mRed\x1b[0m Text");
+        assert_eq!(col_to_char_offset(&line, 0), 0);
+        assert_eq!(col_to_char_offset(&line, 4), 4);
+        assert_eq!(col_to_char_offset(&line, 100), 8);
+    }
+
+    #[test]
+    fn test_col_to_char_offset_wide_chars() {
+        let line = Line::raw("a世b");
+        assert_eq!(col_to_char_offset(&line, 1), 1);
+        assert_eq!(col_to_char_offset(&line, 2), 1); // second cell of 世
+        assert_eq!(col_to_char_offset(&line, 3), 2);
+    }
+
+    #[test]
+    fn test_highlight_chars_keeps_colors() {
+        let line = parse_ansi_line("\x1b[31mRedText\x1b[0m");
+        let highlighted = highlight_chars(&line, 1, 4);
+        assert_eq!(plain(&highlighted), "RedText");
+        let selected: Vec<_> = highlighted
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+            .collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].content, "edT");
+        assert!(highlighted
+            .spans
+            .iter()
+            .all(|s| s.style.fg == Some(Color::Red)));
+    }
+
+    #[test]
+    fn test_selection_in_row() {
+        let row = WrappedRow {
+            line: Line::raw("5678"),
+            line_idx: 2,
+            char_start: 4,
+            char_end: 8,
+        };
+        let pos = TextPosition::new;
+        // Selection inside the row (end is inclusive).
+        assert_eq!(selection_in_row(&row, pos(2, 5), pos(2, 6)), Some((1, 3)));
+        // Starts on an earlier row of the same line.
+        assert_eq!(selection_in_row(&row, pos(2, 1), pos(2, 5)), Some((0, 2)));
+        // Line fully inside a multi-line selection.
+        assert_eq!(selection_in_row(&row, pos(1, 0), pos(3, 0)), Some((0, 4)));
+        // Selection on another line, or on another row of this line.
+        assert_eq!(selection_in_row(&row, pos(3, 0), pos(3, 2)), None);
+        assert_eq!(selection_in_row(&row, pos(2, 0), pos(2, 2)), None);
+    }
+
+    #[test]
+    fn test_build_output_text_highlights_selection() {
+        let mut snapshot = snapshot_with(&["hello", "world"], "", 0);
+        snapshot.selection_range = Some((TextPosition::new(0, 3), TextPosition::new(1, 1)));
+        let text = build_output_text(&snapshot, Rect::new(0, 0, 20, 5));
+        let reversed: Vec<String> = text
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(reversed, vec!["lo", "wo"]);
+    }
+
+    #[test]
+    fn test_build_output_text_scrolls_to_bottom() {
+        let snapshot = snapshot_with(&["1", "2", "3", "4", "5"], "", 0);
+        let text = build_output_text(&snapshot, Rect::new(0, 0, 10, 2));
+        let shown: Vec<String> = text.lines.iter().map(|l| plain(l)).collect();
+        assert_eq!(shown, vec!["4", "5"]);
+    }
+
+    #[test]
+    fn test_compute_frame_layout_fills_screen() {
+        let snapshot = snapshot_with(&["out"], "hi", 2);
+        let layout = compute_frame_layout(&snapshot, Rect::new(0, 0, 40, 20));
+        assert!(layout.queue.is_none());
+        assert!(layout.todo.is_none());
+        assert_eq!(layout.input.height, 3);
+        assert_eq!(layout.output.height, 17);
+        assert_eq!(layout.input.y, 17);
+    }
+
+    #[test]
+    fn test_build_input_layout_cursor_after_full_row() {
+        // 8 columns minus the "> " prefix leaves 6 for text.
+        let snapshot = snapshot_with(&[], "abcdef", 6);
+        let layout = build_input_layout(&snapshot, 8);
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.cursor_row, 1);
+        assert_eq!(layout.cursor_col, 2);
+    }
+
+    #[test]
+    fn test_build_input_layout_cursor_wide_chars() {
+        let text = "世界";
+        let snapshot = snapshot_with(&[], text, text.len());
+        let layout = build_input_layout(&snapshot, 80);
+        assert_eq!(layout.cursor_col, 2 + 4);
+    }
+
+    #[test]
+    fn test_build_input_layout_keeps_highlighting() {
+        let mut snapshot = snapshot_with(&[], "see @a.rs", 9);
+        snapshot.input_display = "see \x1b[36m@a.rs\x1b[0m".to_string();
+        let layout = build_input_layout(&snapshot, 80);
+        assert_eq!(plain(&layout.lines[0]), "> see @a.rs");
+        let file = layout.lines[0]
+            .spans
+            .iter()
+            .find(|s| s.content == "@a.rs")
+            .unwrap();
+        assert_eq!(file.style.fg, Some(Color::Cyan));
+        assert_eq!(layout.cursor_col, 11);
+    }
+
+    #[test]
+    fn test_build_todo_lines_styles() {
+        use crate::tools::create_todo::TodoItem;
+        let todos = vec![
+            TodoItem {
+                id: "1".into(),
+                description: "done".into(),
+                completed: true,
+            },
+            TodoItem {
+                id: "2".into(),
+                description: "open".into(),
+                completed: false,
+            },
+        ];
+        let lines = build_todo_lines(&todos, 40, 10);
+        assert_eq!(plain(&lines[0]), "  [ ] open");
+        assert_eq!(plain(&lines[1]), "  [✓] done");
+        let check = lines[1].spans.iter().find(|s| s.content == "✓").unwrap();
+        assert_eq!(check.style.fg, Some(Color::Green));
+        assert!(lines[1].spans[3].style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn test_build_selection_lines() {
+        let prompt = SelectionPrompt {
+            title: "Pick".into(),
+            options: (1..=5).map(|i| format!("opt {}", i)).collect(),
+        };
+        let lines = build_selection_lines(&prompt, 2, 1, 2);
+        let shown: Vec<String> = lines.iter().map(|l| plain(l)).collect();
+        assert_eq!(
+            shown,
+            vec![
+                "Pick",
+                "",
+                "  ↑ 1 more above",
+                "  opt 2",
+                "> opt 3",
+                "  ↓ 2 more below",
+                "",
+                "(3/5) ↑/↓ navigate, Enter select, Esc cancel",
+            ]
+        );
+        assert!(lines[4].style.add_modifier.contains(Modifier::REVERSED));
+    }
 
     // =============================================================================
     // TextPosition Tests
@@ -2205,7 +2290,7 @@ mod tests {
         let buffer = OutputBuffer::new(100);
         assert_eq!(buffer.max_lines, 100);
         assert_eq!(buffer.lines.len(), 1);
-        assert_eq!(buffer.lines[0], "");
+        assert_eq!(plain(&buffer.lines[0]), "");
     }
 
     #[test]
@@ -2213,7 +2298,7 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("Hello, World!");
         assert_eq!(buffer.lines.len(), 1);
-        assert_eq!(buffer.lines[0], "Hello, World!");
+        assert_eq!(plain(&buffer.lines[0]), "Hello, World!");
     }
 
     #[test]
@@ -2221,7 +2306,7 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("");
         assert_eq!(buffer.lines.len(), 1);
-        assert_eq!(buffer.lines[0], "");
+        assert_eq!(plain(&buffer.lines[0]), "");
     }
 
     #[test]
@@ -2229,9 +2314,9 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("Line 1\nLine 2\nLine 3");
         assert_eq!(buffer.lines.len(), 3);
-        assert_eq!(buffer.lines[0], "Line 1");
-        assert_eq!(buffer.lines[1], "Line 2");
-        assert_eq!(buffer.lines[2], "Line 3");
+        assert_eq!(plain(&buffer.lines[0]), "Line 1");
+        assert_eq!(plain(&buffer.lines[1]), "Line 2");
+        assert_eq!(plain(&buffer.lines[2]), "Line 3");
     }
 
     #[test]
@@ -2239,9 +2324,9 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("Line 1\r\nLine 2\r\nLine 3");
         assert_eq!(buffer.lines.len(), 3);
-        assert_eq!(buffer.lines[0], "Line 1");
-        assert_eq!(buffer.lines[1], "Line 2");
-        assert_eq!(buffer.lines[2], "Line 3");
+        assert_eq!(plain(&buffer.lines[0]), "Line 1");
+        assert_eq!(plain(&buffer.lines[1]), "Line 2");
+        assert_eq!(plain(&buffer.lines[2]), "Line 3");
     }
 
     #[test]
@@ -2249,9 +2334,9 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("Line 1\rLine 2\rLine 3");
         assert_eq!(buffer.lines.len(), 3);
-        assert_eq!(buffer.lines[0], "Line 1");
-        assert_eq!(buffer.lines[1], "Line 2");
-        assert_eq!(buffer.lines[2], "Line 3");
+        assert_eq!(plain(&buffer.lines[0]), "Line 1");
+        assert_eq!(plain(&buffer.lines[1]), "Line 2");
+        assert_eq!(plain(&buffer.lines[2]), "Line 3");
     }
 
     #[test]
@@ -2261,8 +2346,8 @@ mod tests {
         buffer.push_text(" Second");
         buffer.push_text("\nThird");
         assert_eq!(buffer.lines.len(), 2);
-        assert_eq!(buffer.lines[0], "First Second");
-        assert_eq!(buffer.lines[1], "Third");
+        assert_eq!(plain(&buffer.lines[0]), "First Second");
+        assert_eq!(plain(&buffer.lines[1]), "Third");
     }
 
     #[test]
@@ -2270,9 +2355,9 @@ mod tests {
         let mut buffer = OutputBuffer::new(3);
         buffer.push_text("Line 1\nLine 2\nLine 3\nLine 4\nLine 5");
         assert_eq!(buffer.lines.len(), 3);
-        assert_eq!(buffer.lines[0], "Line 3");
-        assert_eq!(buffer.lines[1], "Line 4");
-        assert_eq!(buffer.lines[2], "Line 5");
+        assert_eq!(plain(&buffer.lines[0]), "Line 3");
+        assert_eq!(plain(&buffer.lines[1]), "Line 4");
+        assert_eq!(plain(&buffer.lines[2]), "Line 5");
     }
 
     #[test]
@@ -2280,8 +2365,8 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("Line 1\n");
         assert_eq!(buffer.lines.len(), 2);
-        assert_eq!(buffer.lines[0], "Line 1");
-        assert_eq!(buffer.lines[1], "");
+        assert_eq!(plain(&buffer.lines[0]), "Line 1");
+        assert_eq!(plain(&buffer.lines[1]), "");
     }
 
     #[test]
@@ -2289,154 +2374,8 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("\nLine 1");
         assert_eq!(buffer.lines.len(), 2);
-        assert_eq!(buffer.lines[0], "");
-        assert_eq!(buffer.lines[1], "Line 1");
-    }
-
-    // =============================================================================
-    // strip_ansi_codes Tests
-    // =============================================================================
-
-    #[test]
-    fn test_strip_ansi_codes_no_ansi() {
-        let input = "Hello, World!";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "Hello, World!");
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_with_color() {
-        let input = "\x1b[31mRed Text\x1b[0m";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "Red Text");
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_multiple_colors() {
-        let input = "\x1b[31mRed\x1b[0m \x1b[32mGreen\x1b[0m \x1b[34mBlue\x1b[0m";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "Red Green Blue");
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_empty_string() {
-        let input = "";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_only_ansi() {
-        let input = "\x1b[31m\x1b[0m";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_bold_and_color() {
-        let input = "\x1b[1m\x1b[31mBold Red\x1b[0m";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "Bold Red");
-    }
-
-    // =============================================================================
-    // screen_col_to_char_offset Tests
-    // =============================================================================
-
-    #[test]
-    fn test_screen_col_to_char_offset_no_ansi() {
-        let line = "Hello, World!";
-        assert_eq!(screen_col_to_char_offset(line, 0), 0);
-        assert_eq!(screen_col_to_char_offset(line, 5), 5);
-        assert_eq!(screen_col_to_char_offset(line, 13), 13);
-    }
-
-    #[test]
-    fn test_screen_col_to_char_offset_with_ansi() {
-        let line = "\x1b[31mRed\x1b[0m Text";
-        // Screen position 0 should map to char 0 (before 'R')
-        assert_eq!(screen_col_to_char_offset(line, 0), 0);
-        // Screen position 3 should map to char 3 (before ' ')
-        assert_eq!(screen_col_to_char_offset(line, 3), 3);
-        // Screen position 7 should map to char 7 (end of 'Text')
-        assert_eq!(screen_col_to_char_offset(line, 7), 7);
-    }
-
-    #[test]
-    fn test_screen_col_to_char_offset_multiple_ansi() {
-        let line = "\x1b[31mR\x1b[0m\x1b[32mG\x1b[0m\x1b[34mB\x1b[0m";
-        assert_eq!(screen_col_to_char_offset(line, 0), 0);
-        assert_eq!(screen_col_to_char_offset(line, 1), 1);
-        assert_eq!(screen_col_to_char_offset(line, 2), 2);
-        assert_eq!(screen_col_to_char_offset(line, 3), 3);
-    }
-
-    // =============================================================================
-    // wrap_ansi_line Tests
-    // =============================================================================
-
-    #[test]
-    fn test_wrap_ansi_line_no_wrap() {
-        let line = "Hello";
-        let result = wrap_ansi_line(line, 10);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "Hello");
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_exact_width() {
-        let line = "Hello";
-        let result = wrap_ansi_line(line, 5);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "Hello");
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_needs_wrap() {
-        let line = "HelloWorld";
-        let result = wrap_ansi_line(line, 5);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0], "Hello");
-        assert_eq!(result[1], "World");
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_multiple_wraps() {
-        let line = "HelloWorldFooBar";
-        let result = wrap_ansi_line(line, 5);
-        assert_eq!(result.len(), 4);
-        assert_eq!(result[0], "Hello");
-        assert_eq!(result[1], "World");
-        assert_eq!(result[2], "FooBa");
-        assert_eq!(result[3], "r");
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_with_ansi_codes() {
-        let line = "\x1b[31mHelloWorld\x1b[0m";
-        let result = wrap_ansi_line(line, 5);
-        // The closing ANSI code adds a third segment since it comes after the text
-        assert_eq!(result.len(), 3);
-        // First segment should contain ANSI codes and "Hello"
-        assert!(result[0].contains("Hello"));
-        // Second segment should contain "World"
-        assert!(result[1].contains("World"));
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_zero_width() {
-        let line = "Hello";
-        let result = wrap_ansi_line(line, 0);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "");
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_empty_string() {
-        let line = "";
-        let result = wrap_ansi_line(line, 10);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "");
+        assert_eq!(plain(&buffer.lines[0]), "");
+        assert_eq!(plain(&buffer.lines[1]), "Line 1");
     }
 
     // =============================================================================
@@ -2599,55 +2538,6 @@ mod tests {
     }
 
     // =============================================================================
-    // build_output_lines Tests
-    // =============================================================================
-
-    #[test]
-    fn test_build_output_lines_no_wrap() {
-        let lines = vec!["Hello".to_string(), "World".to_string()];
-        let result = build_output_lines(&lines, 20);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0], "Hello");
-        assert_eq!(result[1], "World");
-    }
-
-    #[test]
-    fn test_build_output_lines_with_wrap() {
-        let lines = vec!["HelloWorld".to_string()];
-        let result = build_output_lines(&lines, 5);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0], "Hello");
-        assert_eq!(result[1], "World");
-    }
-
-    #[test]
-    fn test_build_output_lines_empty_input() {
-        let lines: Vec<String> = vec![];
-        let result = build_output_lines(&lines, 20);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "");
-    }
-
-    #[test]
-    fn test_build_output_lines_multiple_with_wrap() {
-        let lines = vec!["12345678".to_string(), "ABCDEFGH".to_string()];
-        let result = build_output_lines(&lines, 4);
-        assert_eq!(result.len(), 4);
-        assert_eq!(result[0], "1234");
-        assert_eq!(result[1], "5678");
-        assert_eq!(result[2], "ABCD");
-        assert_eq!(result[3], "EFGH");
-    }
-
-    #[test]
-    fn test_build_output_lines_zero_width() {
-        let lines = vec!["Hello".to_string()];
-        let result = build_output_lines(&lines, 0);
-        // With zero width, max(1) makes it 1, so "Hello" wraps to 5 lines (one char each)
-        assert_eq!(result.len(), 5);
-    }
-
-    // =============================================================================
     // build_queue_lines Tests
     // =============================================================================
 
@@ -2656,8 +2546,8 @@ mod tests {
         let queue = vec!["First".to_string(), "Second".to_string()];
         let result = build_queue_lines(&queue, 20, 10);
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0], "1) First");
-        assert_eq!(result[1], "2) Second");
+        assert_eq!(plain(&result[0]), "1) First");
+        assert_eq!(plain(&result[1]), "2) Second");
     }
 
     #[test]
@@ -2686,7 +2576,7 @@ mod tests {
         let queue = vec!["VeryLongItemThatNeedsWrapping".to_string()];
         let result = build_queue_lines(&queue, 10, 10);
         assert!(result.len() > 1);
-        assert!(result[0].starts_with("1) "));
+        assert!(plain(&result[0]).starts_with("1) "));
     }
 
     #[test]
@@ -2702,17 +2592,17 @@ mod tests {
         assert_eq!(result.len(), 3);
         // Should render first 3 items without truncation message
         // because truncation only happens when max_lines is hit during wrapping
-        assert_eq!(result[0], "1) Item 1");
-        assert_eq!(result[1], "2) Item 2");
-        assert_eq!(result[2], "3) Item 3");
+        assert_eq!(plain(&result[0]), "1) Item 1");
+        assert_eq!(plain(&result[1]), "2) Item 2");
+        assert_eq!(plain(&result[2]), "3) Item 3");
     }
 
     #[test]
     fn test_build_queue_lines_double_digit_numbering() {
         let queue: Vec<String> = (1..=15).map(|i| format!("Item {}", i)).collect();
         let result = build_queue_lines(&queue, 30, 20);
-        assert!(result[9].starts_with("10) "));
-        assert!(result[14].starts_with("15) "));
+        assert!(plain(&result[9]).starts_with("10) "));
+        assert!(plain(&result[14]).starts_with("15) "));
     }
 
     // =============================================================================
@@ -2735,7 +2625,7 @@ mod tests {
         };
         let layout = build_input_layout(&snapshot, 80);
         assert_eq!(layout.lines.len(), 1);
-        assert_eq!(layout.lines[0], "> ");
+        assert_eq!(plain(&layout.lines[0]), "> ");
         assert_eq!(layout.cursor_row, 0);
         assert_eq!(layout.cursor_col, 2);
     }
@@ -2756,7 +2646,7 @@ mod tests {
         };
         let layout = build_input_layout(&snapshot, 80);
         assert_eq!(layout.lines.len(), 1);
-        assert_eq!(layout.lines[0], "> Hello");
+        assert_eq!(plain(&layout.lines[0]), "> Hello");
         assert_eq!(layout.cursor_row, 0);
         assert_eq!(layout.cursor_col, 7);
     }
@@ -2777,8 +2667,8 @@ mod tests {
         };
         let layout = build_input_layout(&snapshot, 80);
         assert_eq!(layout.lines.len(), 2);
-        assert_eq!(layout.lines[0], "> Line 1");
-        assert_eq!(layout.lines[1], "... Line 2");
+        assert_eq!(plain(&layout.lines[0]), "> Line 1");
+        assert_eq!(plain(&layout.lines[1]), "... Line 2");
     }
 
     #[test]
@@ -2843,28 +2733,6 @@ mod tests {
     // =============================================================================
 
     #[test]
-    fn test_output_buffer_and_build_output_lines_integration() {
-        let mut buffer = OutputBuffer::new(100);
-        buffer.push_text("Line 1\nLine 2\nLine 3");
-        let lines = build_output_lines(&buffer.lines, 80);
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], "Line 1");
-        assert_eq!(lines[1], "Line 2");
-        assert_eq!(lines[2], "Line 3");
-    }
-
-    #[test]
-    fn test_strip_ansi_and_screen_col_integration() {
-        let ansi_line = "\x1b[31mRed Text\x1b[0m Normal";
-        let stripped = strip_ansi_codes(ansi_line);
-        assert_eq!(stripped, "Red Text Normal");
-
-        // Screen position should map correctly
-        let offset = screen_col_to_char_offset(ansi_line, 4);
-        assert_eq!(offset, 4); // Should be at 'T' in "Text"
-    }
-
-    #[test]
     fn test_cursor_navigation_boundaries() {
         let text = "Hello World";
         let mut pos = 11; // End of string
@@ -2899,18 +2767,6 @@ mod tests {
         assert_eq!(prev, 6); // Should go back to start of character
     }
 
-    #[test]
-    fn test_wrap_and_build_lines_integration() {
-        let line = "HelloWorld";
-        let wrapped = wrap_ansi_line(line, 5);
-        assert_eq!(wrapped.len(), 2);
-
-        let built = build_output_lines(&vec![line.to_string()], 5);
-        assert_eq!(built.len(), 2);
-        assert_eq!(built[0], "Hello");
-        assert_eq!(built[1], "World");
-    }
-
     // =============================================================================
     // Additional Edge Cases and Integration Tests
     // =============================================================================
@@ -2920,10 +2776,10 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("Line 1\r\nLine 2\nLine 3\rLine 4");
         assert_eq!(buffer.lines.len(), 4);
-        assert_eq!(buffer.lines[0], "Line 1");
-        assert_eq!(buffer.lines[1], "Line 2");
-        assert_eq!(buffer.lines[2], "Line 3");
-        assert_eq!(buffer.lines[3], "Line 4");
+        assert_eq!(plain(&buffer.lines[0]), "Line 1");
+        assert_eq!(plain(&buffer.lines[1]), "Line 2");
+        assert_eq!(plain(&buffer.lines[2]), "Line 3");
+        assert_eq!(plain(&buffer.lines[3]), "Line 4");
     }
 
     #[test]
@@ -2931,10 +2787,10 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("Line 1\n\n\nLine 2");
         assert_eq!(buffer.lines.len(), 4);
-        assert_eq!(buffer.lines[0], "Line 1");
-        assert_eq!(buffer.lines[1], "");
-        assert_eq!(buffer.lines[2], "");
-        assert_eq!(buffer.lines[3], "Line 2");
+        assert_eq!(plain(&buffer.lines[0]), "Line 1");
+        assert_eq!(plain(&buffer.lines[1]), "");
+        assert_eq!(plain(&buffer.lines[2]), "");
+        assert_eq!(plain(&buffer.lines[3]), "Line 2");
     }
 
     #[test]
@@ -2943,7 +2799,7 @@ mod tests {
         buffer.push_text("\n\n\n");
         assert_eq!(buffer.lines.len(), 4);
         for line in &buffer.lines {
-            assert_eq!(line, "");
+            assert_eq!(plain(line), "");
         }
     }
 
@@ -2952,9 +2808,9 @@ mod tests {
         let mut buffer = OutputBuffer::new(3);
         buffer.push_text("Line 1\nLine 2\nLine 3");
         assert_eq!(buffer.lines.len(), 3);
-        assert_eq!(buffer.lines[0], "Line 1");
-        assert_eq!(buffer.lines[1], "Line 2");
-        assert_eq!(buffer.lines[2], "Line 3");
+        assert_eq!(plain(&buffer.lines[0]), "Line 1");
+        assert_eq!(plain(&buffer.lines[1]), "Line 2");
+        assert_eq!(plain(&buffer.lines[2]), "Line 3");
     }
 
     #[test]
@@ -2973,54 +2829,6 @@ mod tests {
         assert_eq!(min.char_offset, 0);
         assert_eq!(max.line_idx, 1000);
         assert_eq!(max.char_offset, 1000);
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_complex_sequence() {
-        let input = "\x1b[1;31;40mBold Red on Black\x1b[0m";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "Bold Red on Black");
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_multiple_resets() {
-        let input = "\x1b[31mRed\x1b[0m\x1b[0m\x1b[32mGreen\x1b[0m\x1b[0m";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "RedGreen");
-    }
-
-    #[test]
-    fn test_strip_ansi_codes_unterminated() {
-        let input = "\x1b[31mRed text";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "Red text");
-    }
-
-    #[test]
-    fn test_screen_col_to_char_offset_edge_cases() {
-        let line = "abc";
-        assert_eq!(screen_col_to_char_offset(line, 0), 0);
-        assert_eq!(screen_col_to_char_offset(line, 1), 1);
-        assert_eq!(screen_col_to_char_offset(line, 2), 2);
-        assert_eq!(screen_col_to_char_offset(line, 3), 3);
-        // Beyond end should return length
-        assert_eq!(screen_col_to_char_offset(line, 100), 3);
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_single_character() {
-        let line = "A";
-        let result = wrap_ansi_line(line, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "A");
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_with_only_ansi() {
-        let line = "\x1b[31m\x1b[0m";
-        let result = wrap_ansi_line(line, 10);
-        // Should return empty or minimal wrapping
-        assert!(!result.is_empty());
     }
 
     #[test]
@@ -3050,18 +2858,11 @@ mod tests {
     }
 
     #[test]
-    fn test_build_output_lines_with_long_lines() {
-        let lines = vec!["A".repeat(1000)];
-        let result = build_output_lines(&lines, 10);
-        assert_eq!(result.len(), 100); // Should wrap into 100 lines
-    }
-
-    #[test]
     fn test_build_queue_lines_single_item() {
         let queue = vec!["Single item".to_string()];
         let result = build_queue_lines(&queue, 50, 10);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "1) Single item");
+        assert_eq!(plain(&result[0]), "1) Single item");
     }
 
     #[test]
@@ -3069,7 +2870,7 @@ mod tests {
         let queue = vec!["Item\nwith\nnewlines".to_string()];
         let result = build_queue_lines(&queue, 50, 10);
         assert!(result.len() >= 1);
-        assert!(result[0].starts_with("1) "));
+        assert!(plain(&result[0]).starts_with("1) "));
     }
 
     #[test]
@@ -3107,7 +2908,7 @@ mod tests {
         };
         let layout = build_input_layout(&snapshot, 80);
         assert!(layout.lines.len() >= 1);
-        assert!(layout.lines[0].contains("Hello 世界"));
+        assert!(plain(&layout.lines[0]).contains("Hello 世界"));
     }
 
     #[test]
@@ -3115,15 +2916,15 @@ mod tests {
         let mut buffer = OutputBuffer::new(100);
         buffer.push_text("First");
         assert_eq!(buffer.lines.len(), 1);
-        assert_eq!(buffer.lines[0], "First");
+        assert_eq!(plain(&buffer.lines[0]), "First");
 
         buffer.push_text(" Second");
         assert_eq!(buffer.lines.len(), 1);
-        assert_eq!(buffer.lines[0], "First Second");
+        assert_eq!(plain(&buffer.lines[0]), "First Second");
 
         buffer.push_text("\nThird");
         assert_eq!(buffer.lines.len(), 2);
-        assert_eq!(buffer.lines[1], "Third");
+        assert_eq!(plain(&buffer.lines[1]), "Third");
     }
 
     #[test]
@@ -3161,44 +2962,12 @@ mod tests {
     }
 
     #[test]
-    fn test_wrap_ansi_line_exact_boundary() {
-        let line = "12345";
-        let result = wrap_ansi_line(line, 5);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "12345");
-    }
-
-    #[test]
-    fn test_wrap_ansi_line_one_over_boundary() {
-        let line = "123456";
-        let result = wrap_ansi_line(line, 5);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0], "12345");
-        assert_eq!(result[1], "6");
-    }
-
-    #[test]
-    fn test_build_output_lines_single_empty_line() {
-        let lines = vec![String::new()];
-        let result = build_output_lines(&lines, 80);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "");
-    }
-
-    #[test]
     fn test_build_queue_lines_very_wide_width() {
         let queue = vec!["Item 1".to_string(), "Item 2".to_string()];
         let result = build_queue_lines(&queue, 1000, 10);
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0], "1) Item 1");
-        assert_eq!(result[1], "2) Item 2");
-    }
-
-    #[test]
-    fn test_strip_ansi_complex_nesting() {
-        let input = "\x1b[1m\x1b[31m\x1b[4mBold Red Underline\x1b[0m";
-        let result = strip_ansi_codes(input);
-        assert_eq!(result, "Bold Red Underline");
+        assert_eq!(plain(&result[0]), "1) Item 1");
+        assert_eq!(plain(&result[1]), "2) Item 2");
     }
 
     #[test]
@@ -3225,7 +2994,7 @@ mod tests {
         let long_line = "A".repeat(10000);
         buffer.push_text(&long_line);
         assert_eq!(buffer.lines.len(), 1);
-        assert_eq!(buffer.lines[0].len(), 10000);
+        assert_eq!(plain(&buffer.lines[0]).len(), 10000);
     }
 
     #[test]
