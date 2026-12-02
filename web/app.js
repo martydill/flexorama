@@ -14,6 +14,9 @@ function escapeHtml(value) {
 const READONLY_TOOLS = ["search_in_files", "glob"];
 const TODO_TOOLS = ["create_todo", "complete_todo", "list_todos"];
 
+// Chart colours come from the active theme's --chart-* tokens; refreshed by
+// refreshChartColors() whenever the theme changes. Key order is the palette
+// order used by Object.values(CHART_COLORS).
 const CHART_COLORS = {
   neonGreen: '#39ff14',
   blue: '#6b7cff',
@@ -24,11 +27,22 @@ const CHART_COLORS = {
   yellow: '#fbbf24',
 };
 
+function themeToken(name, fallback) {
+  return window.FlexoramaThemes ? window.FlexoramaThemes.token(name, fallback) : fallback;
+}
+
+function refreshChartColors() {
+  Object.keys(CHART_COLORS).forEach((key, i) => {
+    CHART_COLORS[key] = themeToken(`--chart-${i + 1}`, CHART_COLORS[key]);
+  });
+}
+
 function getChartDefaults() {
-  const isLight = document.documentElement.classList.contains('light');
-  const textColor = isLight ? '#111827' : '#f4f4f5';
-  const mutedColor = isLight ? '#6b7280' : '#a1a1aa';
-  const gridColor = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.08)';
+  const textColor = themeToken('--chart-text', '#f4f4f5');
+  const mutedColor = themeToken('--chart-muted', '#a1a1aa');
+  const gridColor = themeToken('--chart-grid', 'rgba(255, 255, 255, 0.08)');
+  const sansFont = themeToken('--font-sans', 'sans-serif');
+  const monoFont = themeToken('--font-mono', 'monospace');
 
   return {
     responsive: true,
@@ -38,26 +52,26 @@ function getChartDefaults() {
         labels: {
           color: textColor,
           font: {
-            family: "'Chakra Petch', sans-serif",
+            family: sansFont,
             size: 12,
             weight: '500',
           },
         },
       },
       tooltip: {
-        backgroundColor: isLight ? 'rgba(255, 255, 255, 0.98)' : 'rgba(24, 24, 27, 0.98)',
+        backgroundColor: themeToken('--chart-tooltip-bg', 'rgba(24, 24, 27, 0.98)'),
         titleColor: textColor,
         bodyColor: textColor,
-        borderColor: isLight ? 'rgba(0, 0, 0, 0.1)' : 'rgba(148, 163, 184, 0.3)',
+        borderColor: themeToken('--chart-tooltip-border', 'rgba(148, 163, 184, 0.3)'),
         borderWidth: 1,
         padding: 12,
         titleFont: {
-          family: "'Chakra Petch', sans-serif",
+          family: sansFont,
           size: 13,
           weight: '700',
         },
         bodyFont: {
-          family: "'JetBrains Mono', monospace",
+          family: monoFont,
           size: 12,
         },
       },
@@ -67,7 +81,7 @@ function getChartDefaults() {
         ticks: { 
           color: mutedColor, 
           font: { 
-            family: "'Chakra Petch', sans-serif",
+            family: sansFont,
             size: 11 
           } 
         },
@@ -77,7 +91,7 @@ function getChartDefaults() {
         ticks: { 
           color: mutedColor, 
           font: { 
-            family: "'Chakra Petch', sans-serif",
+            family: sansFont,
             size: 11 
           } 
         },
@@ -164,22 +178,17 @@ function setPlanForm(plan) {
   renderPlanList();
 }
 
-function applyTheme(theme) {
-  state.theme = theme;
-  if (theme === "light") {
-    document.documentElement.classList.add("light");
-  } else {
-    document.documentElement.classList.remove("light");
-  }
-  const btn = document.getElementById("mode-toggle");
-  if (btn) {
-    btn.textContent = theme === "light" ? "☀" : "☾";
-    btn.title = theme === "light" ? "Switch to dark mode" : "Switch to light mode";
-    btn.setAttribute("aria-label", btn.title);
-  }
-  localStorage.setItem("flexorama-theme", theme);
+function applyTheme(themeId) {
+  const themes = window.FlexoramaThemes;
+  if (!themes) return;
+  const theme = themes.apply(themeId);
+  themes.save(theme.id);
+  state.theme = theme.id;
+  const select = document.getElementById("theme-select");
+  if (select) select.value = theme.id;
+  refreshChartColors();
 
-  // Update stats charts if on stats tab
+  // Re-render stats charts with the new theme's colours if they are showing
   if (state.activeTab === "stats" && state.statsData.overview) {
     updateStatsCharts();
   }
@@ -2362,15 +2371,23 @@ function initTabs() {
 }
 
 function initTheme() {
-  const stored = localStorage.getItem("flexorama-theme") || localStorage.getItem("theme-preference");
-  const initial = stored === "light" || stored === "dark" ? stored : "dark";
-  applyTheme(initial);
-  const toggle = document.getElementById("mode-toggle");
-  if (toggle) {
-    toggle.addEventListener("click", () => {
-      applyTheme(state.theme === "light" ? "dark" : "light");
-    });
+  const themes = window.FlexoramaThemes;
+  const select = document.getElementById("theme-select");
+  if (!themes) {
+    if (select) select.hidden = true;
+    return;
   }
+  if (select) {
+    select.innerHTML = "";
+    themes.list.forEach((theme) => {
+      const option = document.createElement("option");
+      option.value = theme.id;
+      option.textContent = theme.name;
+      select.appendChild(option);
+    });
+    select.addEventListener("change", () => applyTheme(select.value));
+  }
+  applyTheme(themes.initial());
 }
 
 // File autocomplete functionality
@@ -2966,7 +2983,6 @@ function createConversationsChart(ctx, data) {
 
 function createModelsChart(ctx, data) {
   if (!data || data.length === 0) return null;
-  const isLight = document.documentElement.classList.contains('light');
   const colors = Object.values(CHART_COLORS);
   return new Chart(ctx, {
     type: 'pie',
@@ -2975,7 +2991,7 @@ function createModelsChart(ctx, data) {
       datasets: [{
         data: data.map(d => d.total_tokens),
         backgroundColor: data.map((_, i) => colors[i % colors.length]),
-        borderColor: isLight ? '#ffffff' : '#18181b',
+        borderColor: themeToken('--chart-slice-border', '#18181b'),
         borderWidth: 2,
       }],
     },
@@ -2988,7 +3004,6 @@ function createModelsChart(ctx, data) {
 
 function createProvidersChart(ctx, data) {
   if (!data || data.length === 0) return null;
-  const isLight = document.documentElement.classList.contains('light');
   const colors = Object.values(CHART_COLORS);
   return new Chart(ctx, {
     type: 'doughnut',
@@ -2997,7 +3012,7 @@ function createProvidersChart(ctx, data) {
       datasets: [{
         data: data.map(d => d.total_tokens),
         backgroundColor: data.map((_, i) => colors[i % colors.length]),
-        borderColor: isLight ? '#ffffff' : '#18181b',
+        borderColor: themeToken('--chart-slice-border', '#18181b'),
         borderWidth: 2,
       }],
     },

@@ -472,6 +472,7 @@ impl PermissionHub {
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
+const THEME_JS: &str = include_str!("../web/theme.js");
 // Third-party frontend assets are vendored (not loaded from a CDN) so a
 // compromised CDN cannot inject script into a page that can launch processes.
 const VENDOR_HIGHLIGHT_JS: &str = include_str!("../web/vendor/highlight.min.js");
@@ -714,6 +715,7 @@ pub async fn launch_web_ui(state: WebState, port: u16) -> Result<()> {
     let router = Router::new()
         .route("/", get(serve_index))
         .route("/app.js", get(serve_app_js))
+        .route("/theme.js", get(serve_theme_js))
         .route("/vendor/{file}", get(serve_vendor_asset))
         .route("/api/health", get(health))
         .route("/api/conversations", get(list_conversations))
@@ -801,6 +803,10 @@ async fn serve_index(State(state): State<WebState>) -> impl IntoResponse {
 
 async fn serve_app_js() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/javascript")], APP_JS)
+}
+
+async fn serve_theme_js() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "application/javascript")], THEME_JS)
 }
 
 async fn serve_vendor_asset(Path(file): Path<String>) -> Response {
@@ -4719,6 +4725,32 @@ mod host_guard_tests {
         assert!(!INDEX_HTML.contains("cdn.jsdelivr.net"));
         assert!(INDEX_HTML.contains("/vendor/highlight.min.js"));
         assert!(INDEX_HTML.contains("/vendor/chart.umd.js"));
+    }
+
+    #[test]
+    fn index_html_loads_theme_bootstrap_in_head() {
+        let head_end = INDEX_HTML.find("</head>").expect("index.html has a head");
+        let theme_script = INDEX_HTML
+            .find(r#"<script src="/theme.js"></script>"#)
+            .expect("index.html loads /theme.js");
+        assert!(
+            theme_script < head_end,
+            "theme.js must load before first paint"
+        );
+    }
+
+    #[test]
+    fn theme_registry_matches_stylesheet() {
+        for id in ["dark", "light", "mission-control", "editorial"] {
+            assert!(
+                THEME_JS.contains(&format!(r#"id: "{id}""#)),
+                "theme.js lists {id}"
+            );
+            assert!(
+                INDEX_HTML.contains(&format!(r#"[data-theme="{id}"]"#)),
+                "index.html styles {id}"
+            );
+        }
     }
 
     fn guarded_router() -> Router {

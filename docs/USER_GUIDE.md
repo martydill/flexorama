@@ -218,6 +218,21 @@ whole response with syntax highlighting.
 chats (streaming toggle, agent switcher, context viewer), plans, MCP servers, agents, skills and
 usage stats.
 
+### Themes
+
+Pick a theme from the selector at the top right. The choice is saved in your browser and applied
+before the page draws, so there is no flash of the default theme on reload.
+
+| Theme | Look |
+| --- | --- |
+| Classic Dark (default) | The original dark UI with an orange accent |
+| Classic Light | The original UI on a light background |
+| Mission Control | Dark and flat: full-width panes separated by thin lines, lime accent, Geist and Geist Mono type, messages in one centred column |
+| Editorial | Warm paper and ink with a vermilion accent: serif reading type, your prompt shown as a pull quote, tool calls as quiet notes |
+
+Themes change colours, type, corner rounding and some spacing; every theme has the same tabs and
+controls. The Stats charts and code highlighting follow the active theme.
+
 ## Logging and troubleshooting
 
 Startup is quiet by default (warnings and errors only). Use `-v/--verbose`, or set `RUST_LOG`
